@@ -880,7 +880,7 @@ host serves nothing without an account (`find` without one was answered HTTP 401
 recorded live on 2026-11-20), so the find, catalogue, metadata, data and download answers are built
 from GENESIS's documented shapes and the answers recorded on the sibling GENESIS-Online host, with
 this database's codes and region keys (**a live check with an account is still open**).
-`tools/interop/` checks the built server against the official client 2.4.0 (stdio and HTTP; legacy,
+`tools/interop/` checks the built server against the official client 2.5.0 (stdio and HTTP; legacy,
 auto and pinned 2026-07-28) in ci.yml's `interop` job; `interop.json` gives both servers a test
 token (`env`) and starts the HTTP server with a bearer token (`authToken`), checking that a request
 without it is 401.
