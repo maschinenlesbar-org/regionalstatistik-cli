@@ -185,7 +185,7 @@ have shortened is not `complete`.
 
 ## Licence
 
-Code: AGPL-3.0-or-later or commercial
+Code: AGPL-3.0-or-later
 ([LICENSING.md](https://github.com/maschinenlesbar-org/regionalstatistik-cli/blob/main/LICENSING.md)).
 Data: the figures come from the Statistische Ämter des Bundes und der Länder, served live, under the
 [Datenlizenz Deutschland – Namensnennung – Version 2.0](https://www.govdata.de/dl-de/by-2-0):
