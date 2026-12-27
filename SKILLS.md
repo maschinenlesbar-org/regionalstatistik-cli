@@ -18,7 +18,8 @@ They compose: **finder → data-fetch** (or **→ table-download**).
 - The `regstat` CLI on PATH: `npm install -g @maschinenlesbar.org/regionalstatistik-cli`.
 - **Credentials** (except `regstat hello`): a free Regionaldatenbank account
   (registration mandatory since May 2025). Set `REGIONALSTATISTIK_USERNAME` +
-  `REGIONALSTATISTIK_PASSWORD` (or `REGIONALSTATISTIK_API_TOKEN`). Register at
+  `REGIONALSTATISTIK_PASSWORD` (or `REGIONALSTATISTIK_API_TOKEN`; each also as `_FILE`), or store
+  it once with `regstat config set`. Register at
   https://www.regionalstatistik.de/genesis/online. No credential is bundled.
 
 ## Installing the plugin
