@@ -65,7 +65,7 @@ test("only one of --username/--password exits 2 before any request", async () =>
   const code = await run(["catalogue", "tables", "--username", "USER123456"], cli.deps);
   assert.equal(code, 2);
   assert.equal(cli.mt.calls.length, 0);
-  assert.match(cli.err.join("\n"), /BOTH --username and --password/);
+  assert.match(cli.err.join("\n"), /A login is a username and a password, or a token\. Set: --username only; the password is missing\./);
 });
 
 test("--token sends the token in the username header", async () => {
@@ -78,12 +78,12 @@ test("--token sends the token in the username header", async () => {
   assert.equal(bodyOf(req).get("selection"), "12411*");
 });
 
-test("a credential passed via --token warns to stderr, recommending the env var", async () => {
+test("a secret passed via --token still works and warns that the flag goes away, naming what to use instead", async () => {
   const cli = makeCli(() => jsonResponse(fx.tablesList));
   const code = await run([...TOKEN, "catalogue", "tables", "12411*"], cli.deps);
   assert.equal(code, 0);
   const errText = cli.err.join("\n");
-  assert.match(untimed(errText), /^WARN  \[regstat\.cli\] credential\(s\) passed on the command line are visible in the process list/m);
+  assert.match(untimed(errText), /^WARN  \[regstat\.config\] --token is deprecated and will be removed .*Use --token-stdin, REGIONALSTATISTIK_API_TOKEN, REGIONALSTATISTIK_API_TOKEN_FILE or `regstat config set token`/m);
   assert.match(errText, /REGIONALSTATISTIK_API_TOKEN/);
   // The credential value itself is never printed.
   assert.doesNotMatch(errText, /0123456789abcdef/);
@@ -95,7 +95,7 @@ test("a credential from the environment does NOT trigger the argv warning", asyn
   });
   const code = await run(["find", "Bevölkerung"], cli.deps);
   assert.equal(code, 0);
-  assert.doesNotMatch(cli.err.join("\n"), /visible in the process list/);
+  assert.doesNotMatch(cli.err.join("\n"), /WARN|deprecated/);
 });
 
 test("REGIONALSTATISTIK_USERNAME/PASSWORD from the environment seed the credentials", async () => {
@@ -142,13 +142,23 @@ test("a lone --username flag with an env token is a usage error, not a silent to
   const code = await run(["--username", "flaguser", "logincheck"], cli.deps);
   assert.equal(code, 2);
   assert.equal(cli.mt.calls.length, 0);
-  assert.match(cli.err.join("\n"), /BOTH --username and --password/);
+  assert.match(cli.err.join("\n"), /A login is a username and a password, or a token\. Set: --username only; the password is missing\./);
   // ...and says that the env token was set aside, before the pair error.
   assert.equal(
     untimed(cli.err[0] ?? ""),
     "INFO  [regstat.cli] the token from REGIONALSTATISTIK_API_TOKEN is not used: --username on the command line " +
       "selects a username and password login (the other half may come from its environment variable).",
   );
+});
+
+test("--password-stdin beats a token from a variable or its _FILE form too, and the note names both", async () => {
+  for (const env of [{ REGIONALSTATISTIK_API_TOKEN: "envtok" }, { REGIONALSTATISTIK_API_TOKEN_FILE: "/nonexistent/token" }]) {
+    const cli = makeCli(() => jsonResponse(fx.loginOk), { ...env, REGIONALSTATISTIK_USERNAME: "envuser" });
+    cli.deps.io.readPiped = async () => "pipedpass";
+    assert.equal(await run(["--password-stdin", "logincheck"], cli.deps), 0, cli.err.join("\n"));
+    assert.deepEqual([cli.mt.last().headers?.["username"], cli.mt.last().headers?.["password"]], ["envuser", "pipedpass"]);
+    assert.match(untimed(cli.err[0] ?? ""), new RegExp(`the token from .*${Object.keys(env)[0]}.* is not used: --password-stdin on the command line`));
+  }
 });
 
 test("a --username flag combines with REGIONALSTATISTIK_PASSWORD (flag wins per field)", async () => {
@@ -225,7 +235,7 @@ test("a control character in an env credential is rejected before any request", 
   const code = await run(["catalogue", "tables", "12411"], cli.deps);
   assert.equal(code, 2);
   assert.equal(cli.mt.calls.length, 0);
-  assert.match(cli.err.join("\n"), /REGIONALSTATISTIK_API_TOKEN contains control characters/);
+  assert.match(cli.err.join("\n"), /The token in the environment variable REGIONALSTATISTIK_API_TOKEN cannot be used: The value holds a control character/);
 });
 
 test("a credential or User-Agent above U+00FF is a usage error, not Unexpected error", async () => {
@@ -245,7 +255,7 @@ test("a credential or User-Agent above U+00FF is a usage error, not Unexpected e
   }
   const env = makeCli(() => jsonResponse(fx.loginOk), { REGIONALSTATISTIK_USERNAME: "u", REGIONALSTATISTIK_PASSWORD: "pw\u20ac123" });
   await run(["logincheck"], env.deps);
-  assert.match(env.err.join("\n"), /Environment variable REGIONALSTATISTIK_PASSWORD contains characters outside Latin-1/);
+  assert.match(env.err.join("\n"), /The password in the environment variable REGIONALSTATISTIK_PASSWORD cannot be used: Value contains characters outside Latin-1/);
 });
 
 test("a Latin-1 credential (umlaut) is accepted and sent", async () => {
@@ -268,7 +278,7 @@ test("a blank --token/--username/--password/--user-agent is a usage error, not a
     const code = await run(argv, cli.deps);
     assert.equal(code, 2, argv.join(" "));
     assert.equal(cli.mt.calls.length, 0);
-    assert.match(cli.err.join("\n"), /Expected a non-empty value/);
+    assert.match(cli.err.join("\n"), /Expected a non-empty value|option '--(token|username)' is invalid: The value is empty\./);
   }
 });
 
@@ -276,7 +286,7 @@ test("a credential with surrounding whitespace is rejected, not silently trimmed
   const flag = makeCli(() => jsonResponse(fx.loginOk));
   assert.equal(await run(["--username", " spaced user ", "--password", "p", "logincheck"], flag.deps), 2);
   assert.equal(flag.mt.calls.length, 0);
-  assert.match(flag.err.join("\n"), /--username <user>' is invalid: Value has leading or trailing whitespace/);
+  assert.match(flag.err.join("\n"), /'--username' is invalid: Value has leading or trailing whitespace/);
   assert.doesNotMatch(flag.err.join("\n"), /spaced user/);
 
   const env = makeCli(() => jsonResponse(fx.loginOk), {
@@ -287,7 +297,7 @@ test("a credential with surrounding whitespace is rejected, not silently trimmed
   assert.equal(env.mt.calls.length, 0);
   assert.match(
     env.err.join("\n"),
-    /Environment variable REGIONALSTATISTIK_PASSWORD has leading or trailing whitespace/,
+    /The password in the environment variable REGIONALSTATISTIK_PASSWORD cannot be used: Value has leading or trailing whitespace/,
   );
   assert.doesNotMatch(env.err.join("\n"), /pass with trailing space/);
 });
@@ -309,7 +319,7 @@ test("a malformed env credential does not break --help, --version, hello or an o
       REGIONALSTATISTIK_PASSWORD: bad,
     });
     assert.equal(await run(argv, cli.deps), 0, argv.join(" "));
-    assert.doesNotMatch(cli.err.join("\n"), /Environment variable/);
+    assert.doesNotMatch(cli.err.join("\n"), /ERROR|cannot be used/);
   }
   const flag = makeCli(() => jsonResponse(fx.loginOk), { REGIONALSTATISTIK_PASSWORD: bad });
   assert.equal(await run(["--username", "u", "--password", "good", "logincheck"], flag.deps), 0);
@@ -327,7 +337,7 @@ test("a malformed env credential still fails the command that would send it", as
   });
   assert.equal(await run(["logincheck"], cli.deps), 2);
   assert.equal(cli.mt.calls.length, 0);
-  assert.equal(untimed(cli.err.join("\n")), "ERROR [regstat.cli] Environment variable REGIONALSTATISTIK_PASSWORD contains control characters.");
+  assert.equal(untimed(cli.err.join("\n")), "ERROR [regstat.cli] The password in the environment variable REGIONALSTATISTIK_PASSWORD cannot be used: The value holds a control character (a line break, perhaps).");
 });
 
 test("a blank <term> on find is rejected before any request", async () => {
@@ -431,7 +441,7 @@ test("the live 404 + flat Code 2 reply (bad credentials) exits 1, not 4", async 
   const errText = cli.err.join("\n");
   assert.match(errText, /GENESIS status 2/);
   assert.match(errText, /Nutzernamen/);
-  assert.match(untimed(errText), /^INFO  \[regstat\.api\] check your credentials \(--token or --username\/--password, or the ones stored with `regstat config`\)\./m);
+  assert.match(untimed(errText), /^INFO  \[regstat\.api\] check your credentials \(the flags, the REGIONALSTATISTIK_\* variables, a mounted file, or the ones stored with `regstat config`\)\./m);
   assert.doesNotMatch(errText, /Unexpected error/);
 });
 
@@ -900,7 +910,7 @@ test("--password whose value starts with -- is a usage error pointing to the env
     assert.equal(await run(argv, cli.deps), 2, argv.join(" "));
     assert.equal(cli.mt.calls.length, 0);
     const err = cli.err.join("\n");
-    assert.match(err, /option '--password <pass>' is invalid: the value starts with "--"/);
+    assert.match(err, /option '--password' is invalid: the value starts with "--"/);
     assert.match(err, /REGIONALSTATISTIK_PASSWORD/);
     assert.ok(!err.includes("s3cret-pw"), err);
   }

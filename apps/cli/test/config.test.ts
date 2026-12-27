@@ -13,8 +13,7 @@ import { run } from "../src/cli/run.js";
 import { RegionalstatistikClient } from "@maschinenlesbar.org/regionalstatistik-client/internal/client";
 import { RegionalstatistikError } from "@maschinenlesbar.org/regionalstatistik-client/internal/errors";
 import type { CliDeps } from "../src/cli/io.js";
-import { readSecretFrom } from "../src/cli/io.js";
-import { CredentialStore, credentialValueProblem, maskCredential, resolveCredentialsPath } from "../src/cli/credentials.js";
+import { readSecretFrom, CredentialStore, credentialProblem, maskCredential, resolveCredentialsPath } from "../src/cli/credentials.js";
 import type { HttpRequest, HttpResponse } from "@maschinenlesbar.org/regionalstatistik-client/internal/http";
 import { makeMockTransport, jsonResponse, untimed } from "./helpers.js";
 import * as fx from "@maschinenlesbar.org/regionalstatistik-client/test/fixtures";
@@ -85,10 +84,10 @@ const MASKED: Record<string, [string, string]> = {
 
 for (const [name, [value, mask]] of Object.entries(MASKED)) {
   test(`config set/get/list/unset ${name}: stored from the prompt, mode 0600 in a 0700 directory, shown masked`, async () => {
-    const cli = makeCli({ secret: `${value}\n` });
+    const cli = makeCli({ secret: value });
     try {
       assert.equal(await run(["config", "set", name], cli.deps), 0);
-      assert.equal(cli.store.get(name), value);
+      assert.equal(cli.store.stored(name)?.value, value);
       assert.equal(statSync(cli.store.path).mode & 0o777, 0o600);
       assert.equal(statSync(join(cli.dir, "regionalstatistik")).mode & 0o777, 0o700);
       assert.ok(untimed(cli.err.join("\n")).includes(`INFO  [regstat.config] Stored ${name} (${mask}) in `), cli.err.join("\n"));
@@ -106,7 +105,7 @@ for (const [name, [value, mask]] of Object.entries(MASKED)) {
       assert.match(untimed(cli.err.join("\n")), /^INFO  \[regstat\.config\] Credentials file: .*regionalstatistik\/credentials/m);
 
       assert.equal(await run(["config", "unset", name], cli.deps), 0);
-      assert.equal(cli.store.get(name), undefined);
+      assert.equal(cli.store.stored(name)?.value, undefined);
       assert.equal(await run(["config", "unset", name], cli.deps), 1);
       assert.equal(await run(["config", "get", name], cli.deps), 1);
     } finally {
@@ -135,7 +134,7 @@ test("config set never takes the value from the command line, and never repeats 
       assert.equal(await run(["config", "set", name, value], cli.deps), 2, name);
       assert.match(cli.err.join("\n"), /takes the name only/);
       assert.ok(!cli.err.join("\n").includes(value), name);
-      assert.equal(cli.store.get(name), undefined);
+      assert.equal(cli.store.stored(name)?.value, undefined);
     } finally {
       cli.cleanup();
     }
@@ -155,7 +154,7 @@ test("config set refuses a blank value, a control character or surrounding space
     try {
       assert.equal(await run(["config", "set", "password"], cli.deps), 2, JSON.stringify(secret));
       assert.match(cli.err.join("\n"), /Nothing was stored/);
-      assert.equal(cli.store.get("password"), undefined);
+      assert.equal(cli.store.stored("password"), undefined);
     } finally {
       cli.cleanup();
     }
@@ -164,10 +163,10 @@ test("config set refuses a blank value, a control character or surrounding space
 
 test("config set keeps what the library accepts for a password: spaces and a tab inside, Latin-1, a leading --", async () => {
   for (const secret of [PASS, "a\tb c", "Grüße-ß", "--startet-mit-strichen", "!#$%&'()*+,;=?@[]"]) {
-    const cli = makeCli({ secret: `${secret}\r\n` });
+    const cli = makeCli({ secret });
     try {
       assert.equal(await run(["config", "set", "password"], cli.deps), 0, JSON.stringify(secret));
-      assert.equal(cli.store.get("password"), secret);
+      assert.equal(cli.store.stored("password")?.value, secret);
     } finally {
       cli.cleanup();
     }
@@ -236,7 +235,7 @@ test("a login is never pieced together from two places", async () => {
     cli.store.set("password", PASS);
     // The env var gives a username, so the file's password is not used: the pair error.
     assert.equal(await run(["catalogue", "tables", "12411*"], cli.deps), 2);
-    assert.match(cli.err.join("\n"), /Provide BOTH --username and --password/);
+    assert.match(cli.err.join("\n"), /Set: REGIONALSTATISTIK_USERNAME only; the password is missing\./);
     assert.equal(cli.mt.calls.length, 0);
     // A --password flag alone does not pick the username out of the file either.
     const bare = { ...cli.deps, env: {} };
@@ -244,14 +243,14 @@ test("a login is never pieced together from two places", async () => {
     cli.store.set("username", USER);
     cli.err.length = 0;
     assert.equal(await run(["--password", "flagpass", "catalogue", "tables", "12411*"], bare), 2);
-    assert.match(cli.err.join("\n"), /Provide BOTH --username and --password/);
+    assert.match(cli.err.join("\n"), /Set: --password only; the username is missing\./);
     assert.equal(cli.mt.calls.length, 0);
   } finally {
     cli.cleanup();
   }
 });
 
-test("half a login names where it came from, and a stored login it set aside (results/01 bug 01-1)", async () => {
+test("half a login names where it came from, and that the credentials file is not read then (results/01 bug 01-1)", async () => {
   const cli = makeCli();
   try {
     // A flag's half next to a full stored login.
@@ -260,7 +259,7 @@ test("half a login names where it came from, and a stored login it set aside (re
     assert.equal(await run(["--username", "flaguser", "find", "bevoelkerung"], cli.deps), 2);
     assert.match(
       untimed(cli.err.join("\n")),
-      /^ERROR \[regstat\.cli\] Provide BOTH --username and --password \(or use --token\)\. Env: REGIONALSTATISTIK_USERNAME \+ REGIONALSTATISTIK_PASSWORD, or REGIONALSTATISTIK_API_TOKEN\. Set: --username only\. A login is stored in the credentials file, but it is not read while a flag or a REGIONALSTATISTIK_\* variable gives any credential: remove --username to use it\.$/m,
+      /^ERROR \[regstat\.cli\] A login is a username and a password, or a token\. Set: --username only; the password is missing\. The credentials file is not read while a flag, a variable or a mounted file gives a credential\.$/m,
     );
     assert.equal(cli.mt.calls.length, 0);
     // A variable's half next to a stored login, and next to a stored token.
@@ -268,27 +267,25 @@ test("half a login names where it came from, and a stored login it set aside (re
       cli.err.length = 0;
       assert.equal(await run(["find", "bevoelkerung"], { ...cli.deps, env }), 2);
       const name = Object.keys(env)[0] as string;
-      assert.match(cli.err.join("\n"), new RegExp(`Set: ${name} only\\. A login is stored in the credentials file, .*: remove ${name} to use it\\.`));
+      assert.match(cli.err.join("\n"), new RegExp(`Set: ${name} only; the (username|password) is missing\\. The credentials file is not read while`));
     }
     cli.store.unset("username");
     cli.store.unset("password");
     cli.store.set("token", TOKEN);
     cli.err.length = 0;
     assert.equal(await run(["find", "bevoelkerung"], { ...cli.deps, env: { REGIONALSTATISTIK_USERNAME: "envuser" } }), 2);
-    assert.match(cli.err.join("\n"), /Set: REGIONALSTATISTIK_USERNAME only\. A login is stored in the credentials file/);
-    // A credentials file that cannot be read is not mentioned, and does not stop the message.
+    assert.match(cli.err.join("\n"), /Set: REGIONALSTATISTIK_USERNAME only; the password is missing\. The credentials file is not read while/);
+    // A credentials file that cannot be read does not stop the message.
     cli.err.length = 0;
     chmodSync(cli.store.path, 0o644);
     assert.equal(await run(["find", "bevoelkerung"], { ...cli.deps, env: { REGIONALSTATISTIK_PASSWORD: "envpass" } }), 2);
-    assert.match(cli.err.join("\n"), /Set: REGIONALSTATISTIK_PASSWORD only\.$/m);
-    assert.doesNotMatch(cli.err.join("\n"), /credentials file/);
-    // No stored login: the source is named, the file is not mentioned.
+    assert.match(cli.err.join("\n"), /Set: REGIONALSTATISTIK_PASSWORD only; the username is missing\./);
+    // No stored login: the same.
     chmodSync(cli.store.path, 0o600);
     cli.store.unset("token");
     cli.err.length = 0;
     assert.equal(await run(["--password", "flagpass", "find", "bevoelkerung"], cli.deps), 2);
-    assert.match(cli.err.join("\n"), /Set: --password only\.$/m);
-    assert.doesNotMatch(cli.err.join("\n"), /credentials file/);
+    assert.match(cli.err.join("\n"), /Set: --password only; the username is missing\./);
     assert.ok(!cli.err.join("\n").includes("file pass word"));
   } finally {
     cli.cleanup();
@@ -300,7 +297,7 @@ test("a file with half a login is a usage error that names the missing half, bef
   try {
     cli.store.set("username", USER);
     assert.equal(await run(["catalogue", "tables", "12411*"], cli.deps), 2);
-    assert.match(cli.err.join("\n"), /holds a username but no password; `regstat config set password` stores it/);
+    assert.match(cli.err.join("\n"), /Set: the stored username only; the password is missing\. `regstat config set password` stores it/);
     assert.ok(!cli.err.join("\n").includes(USER));
     assert.equal(cli.mt.calls.length, 0);
   } finally {
@@ -314,7 +311,7 @@ test("a value in the file the library would not send is refused, named and not s
     mkdirSync(join(cli.dir, "regionalstatistik"), { mode: 0o700 });
     writeFileSync(cli.store.path, JSON.stringify({ token: ` ${TOKEN}` }), { mode: 0o600 });
     assert.equal(await run(["catalogue", "tables", "12411*"], cli.deps), 1);
-    assert.match(cli.err.join("\n"), /The token in the credentials file .* is not usable: .*leading or trailing whitespace/);
+    assert.match(cli.err.join("\n"), /The token stored in .* cannot be used: .*leading or trailing whitespace/);
     assert.ok(!cli.err.join("\n").includes(TOKEN));
     assert.equal(cli.mt.calls.length, 0);
   } finally {
@@ -388,29 +385,29 @@ test("the credentials file: where it is, what it refuses, and how it masks", () 
   assert.equal(resolveCredentialsPath({ XDG_CONFIG_HOME: "/x" }), "/x/regionalstatistik/credentials");
   assert.equal(resolveCredentialsPath({ XDG_CONFIG_HOME: "relative", HOME: "/home/me" }), "/home/me/.config/regionalstatistik/credentials");
   assert.equal(resolveCredentialsPath({ HOME: "/home/me" }), "/home/me/.config/regionalstatistik/credentials");
-  assert.equal(maskCredential("short"), "****");
-  assert.equal(credentialValueProblem("with inner spaces"), undefined);
-  assert.match(credentialValueProblem("") ?? "", /empty/);
-  assert.match(credentialValueProblem("a\u0085b") ?? "", /control character/);
+  assert.equal(maskCredential("short", "token"), "****");
+  assert.equal(credentialProblem("password", "with inner spaces"), undefined);
+  assert.match(credentialProblem("password", "") ?? "", /empty/);
+  assert.match(credentialProblem("password", "a\u0085b") ?? "", /control character/);
   const dir = mkdtempSync(join(tmpdir(), "regstat-store-"));
   try {
     const path = join(dir, "credentials");
     writeFileSync(path, "{ not json", { mode: 0o600 });
-    assert.throws(() => new CredentialStore(path).get("token"), /not valid JSON/);
+    assert.throws(() => new CredentialStore(path).stored("token")?.value, /not valid JSON/);
     writeFileSync(path, JSON.stringify({ token: 5 }), { mode: 0o600 });
-    assert.throws(() => new CredentialStore(path).get("token"), /not an object of names and strings/);
+    assert.throws(() => new CredentialStore(path).stored("token")?.value, /not an object of names and strings/);
     writeFileSync(path, JSON.stringify(["token"]), { mode: 0o600 });
-    assert.throws(() => new CredentialStore(path).get("token"), /not an object of names and strings/);
+    assert.throws(() => new CredentialStore(path).stored("token")?.value, /not an object of names and strings/);
     mkdirSync(join(dir, "real"));
     writeFileSync(join(dir, "real", "credentials"), JSON.stringify({ token: TOKEN }), { mode: 0o600 });
     symlinkSync(join(dir, "real", "credentials"), join(dir, "link"));
     // A link is named as one, with the fix: the file itself in its place, or the login stored again.
-    assert.throws(() => new CredentialStore(join(dir, "link")).get("token"), (err: Error) => {
+    assert.throws(() => new CredentialStore(join(dir, "link")).stored("token")?.value, (err: Error) => {
       assert.match(err.message, /link is a symbolic link; a credentials file is never read through a link/);
-      assert.match(err.message, /replace the link with the file itself, or remove it and store the login again with `regstat config set token` \(or `username` and `password`\)/);
+      assert.match(err.message, /replace the link with the file itself, or remove it and store token, username, password again with `regstat config set`/);
       return true;
     });
-    assert.throws(() => new CredentialStore(join(dir, "real")).get("token"), /real is not a regular file; it cannot be the credentials file/);
+    assert.throws(() => new CredentialStore(join(dir, "real")).stored("token")?.value, /real is not a regular file; it cannot be the credentials file/);
     const store = new CredentialStore(join(dir, "fresh", "credentials"));
     store.set("token", TOKEN);
     store.set("password", PASS);
@@ -430,9 +427,9 @@ test("a secret piped in is read whole, one trailing newline dropped", async () =
 });
 
 test("maskCredential: a value shows its ends only from 20 characters, a password never (C7)", () => {
-  assert.equal(maskCredential("Sommer2026!x"), "****");
-  assert.equal(maskCredential("a".repeat(19)), "****");
-  assert.equal(maskCredential("abcd0123456789abwxyz"), "abcd…wxyz");
+  assert.equal(maskCredential("Sommer2026!x", "token"), "****");
+  assert.equal(maskCredential("a".repeat(19), "token"), "****");
+  assert.equal(maskCredential("abcd0123456789abwxyz", "token"), "abcd…wxyz");
   assert.equal(maskCredential(TOKEN, "token"), "0123…cdef");
   assert.equal(maskCredential("a-very-long-password-of-40-characters!!!", "password"), "****");
 });
@@ -475,7 +472,7 @@ test("an unwritable config location names the credentials file, for set and for 
     assert.match(cli.err.join("\n"), /Could not write the credentials file .*credentials: EACCES/);
     assert.doesNotMatch(cli.err.join("\n"), /Unexpected error/);
     chmodSync(parent, 0o700);
-    assert.equal(cli.store.get("token"), TOKEN, "nothing was lost");
+    assert.equal(cli.store.stored("token")?.value, TOKEN, "nothing was lost");
   } finally {
     chmodSync(cli.dir, 0o700);
     cli.cleanup();
@@ -500,7 +497,7 @@ test("config refuses -o: the value goes to stdout only, never silently to the te
       assert.deepEqual(cli.out, [], argv.join(" "));
       assert.match(cli.err.join("\n"), /ERROR \[regstat\.cli\] regstat config prints to stdout only/, argv.join(" "));
     }
-    assert.equal(cli.store.get("token"), TOKEN, "unset did not run");
+    assert.equal(cli.store.stored("token")?.value, TOKEN, "unset did not run");
     // `-o -` is stdout, as everywhere.
     cli.out.length = 0;
     assert.equal(await run(["-o", "-", "config", "get", "token", "--reveal"], cli.deps), 0);
@@ -613,12 +610,12 @@ test("set and unset take credentials.lock: a held lock fails after 2 s, a stale 
     assert.throws(() => store.set("password", PASS), /Another regstat config is writing .*credentials; try again\./);
     assert.ok(waits.length > 1 && waits.reduce((a, b) => a + b, 0) >= 2000, `waited ${waits.join(",")}`);
     assert.throws(() => store.unset("username"), /Another regstat config is writing/);
-    assert.deepEqual(store.all(), { username: USER });
+    assert.deepEqual(JSON.parse(readFileSync(store.path, "utf8")), { username: USER });
 
     // A lock older than 30 s is left over from a crash: taken over.
     clock += 31_000;
     store.set("password", PASS);
-    assert.deepEqual(store.all(), { password: PASS, username: USER });
+    assert.deepEqual(JSON.parse(readFileSync(store.path, "utf8")), { password: PASS, username: USER });
     assert.equal(existsSync(`${path}.lock`), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -633,7 +630,7 @@ test("a held lock fails config set with exit 1 and the stored values kept (C8)",
     const store = new CredentialStore(cli.store.path, { sleep: () => undefined, now: (() => { let t = Date.now(); return () => (t += 500); })() });
     assert.equal(await run(["config", "set", "password"], { ...cli.deps, credentials: () => store }), 1);
     assert.match(cli.err.join("\n"), /ERROR \[regstat\.config\] Another regstat config is writing/);
-    assert.deepEqual(cli.store.all(), { username: USER });
+    assert.deepEqual(JSON.parse(readFileSync(cli.store.path, "utf8")), { username: USER });
   } finally {
     cli.cleanup();
   }
@@ -721,24 +718,16 @@ test("a credential a server echoes URL-encoded is replaced in a record; inside t
   }
 });
 
-test("a password with C1 characters that a server echoes is replaced on stdout, in the escaped form stdout prints (#6)", async () => {
-  // The credentials file refuses C1 characters (credentialValueProblem); a variable or a
-  // flag can still carry one, and the library sends it.
+test("a password with a control character, C1 included, is refused by every source and never repeated (#6)", async () => {
   for (const password of ["pass\u0085word123", "pass\u009bword123"]) {
-    const cli = makeCli({ responder: () => jsonResponse({ ...fx.loginOk, Username: USER, Password: password }) });
+    const cli = makeCli({ secret: password });
     try {
-      for (const argv of [["logincheck", "--compact"], ["logincheck"]]) {
-        cli.out.length = 0;
-        const viaEnv = { ...cli.deps, env: { REGIONALSTATISTIK_USERNAME: USER, REGIONALSTATISTIK_PASSWORD: password } };
-        assert.equal(await run(argv, viaEnv), 0, cli.err.join("\n"));
-        const out = cli.out.join("\n");
-        assert.ok(!out.includes("word123"), `${JSON.stringify(password)} ${argv.join(" ")}: ${out}`);
-        assert.match(out, /"Password": ?"\*\*\*"/);
-      }
-      // The same from the flags.
-      cli.out.length = 0;
-      assert.equal(await run(["--username", USER, "--password", password, "logincheck", "--compact"], cli.deps), 0, cli.err.join("\n"));
-      assert.ok(!cli.out.join("\n").includes("word123"), cli.out.join("\n"));
+      assert.equal(await run(["config", "set", "password"], cli.deps), 2);
+      assert.equal(await run(["logincheck"], { ...cli.deps, env: { REGIONALSTATISTIK_USERNAME: USER, REGIONALSTATISTIK_PASSWORD: password } }), 2);
+      assert.match(cli.err.join("\n"), /The password in the environment variable REGIONALSTATISTIK_PASSWORD cannot be used: The value holds a control character/);
+      assert.equal(await run(["--username", USER, "--password", password, "logincheck"], cli.deps), 2);
+      assert.ok(!cli.err.join("\n").includes("word123"), cli.err.join("\n"));
+      assert.equal(cli.mt.calls.length, 0);
     } finally {
       cli.cleanup();
     }
@@ -879,7 +868,7 @@ test("config set refuses a credential given with --token, --username or --passwo
         const cli = makeCli({ secret: "stdinvalue12345-abcdefgh" });
         try {
           assert.equal(await run(argv, cli.deps), 2, argv.join(" "));
-          assert.equal(cli.store.get(name), undefined, `${argv.join(" ")}: nothing stored`);
+          assert.equal(cli.store.stored(name)?.value, undefined, `${argv.join(" ")}: nothing stored`);
           const err = cli.err.join("\n");
           assert.match(err, new RegExp(`takes the name only.*${flag} is not read here.*shell history`), argv.join(" "));
           assert.ok(!err.includes(flagValue), "the flag's value is not repeated");
@@ -893,7 +882,7 @@ test("config set refuses a credential given with --token, --username or --passwo
   const env = makeCli({ secret: TOKEN, env: { REGIONALSTATISTIK_API_TOKEN: "envtoken-1234567" } });
   try {
     assert.equal(await run(["config", "set", "token"], env.deps), 0);
-    assert.equal(env.store.get("token"), TOKEN);
+    assert.equal(env.store.stored("token")?.value, TOKEN);
   } finally {
     env.cleanup();
   }

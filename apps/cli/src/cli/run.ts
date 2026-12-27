@@ -4,9 +4,9 @@
 
 import { CommanderError, type Command } from "commander";
 import { buildProgram, defaultDeps } from "./program.js";
-import { escapeControlChars } from "./shared.js";
+import { escapeControlChars, GIVE_CREDENTIALS_HINT } from "./shared.js";
 import { OutputError, OutputRefusedError, logOf, type CliDeps } from "./io.js";
-import { CredentialsFileError } from "./credentials.js";
+import { CredentialsError } from "./credentials.js";
 import { DEFAULT_LOG_FORMAT, LOG_PROGRAM, createLogger, logFormatFromArgv, type LogFormat, type Logger } from "./log.js";
 import {
   RegionalstatistikApiError,
@@ -347,8 +347,8 @@ function urlsWithin(value: string): string[] {
  * print: `io.out` is redacted, and the log (`deps.log`) replaces them in each record's
  * message before formatting it, then writes to the raw `io.err`, so the frame is never
  * touched. `io.err` itself is redacted too, for anything that writes to stderr without
- * the log. The returned `io.redact` adds secrets later (`Redaction.addSecret`): the
- * login read from the credentials file.
+ * the log. The returned deps' `addSecret` adds a secret later
+ * (`Redaction.addSecret`): a credential found outside argv and the environment.
  */
 export function withRedactedOutput(deps: CliDeps, argv: readonly string[]): CliDeps {
   const redaction = redactionFor(argv, deps.env ?? process.env);
@@ -361,11 +361,8 @@ export function withRedactedOutput(deps: CliDeps, argv: readonly string[]): CliD
       // `config get --reveal`: the value as stored, not as the run's redaction makes it.
       outRaw: deps.io.outRaw ?? out,
       err: (text) => err(redaction.err(text)),
-      // A login read from the credentials file (`action()`) is kept out the same way.
-      redact: (more) => {
-        for (const value of more) redaction.addSecret(value);
-      },
     },
+    addSecret: redaction.addSecret,
     log: createLogger({
       format: logFormatFromArgv(argv),
       write: err,
@@ -400,7 +397,7 @@ function areaOf(err: RegionalstatistikError): string {
   if (err instanceof RegionalstatistikNetworkError) return "http";
   if (err instanceof RegionalstatistikParseError) return "api";
   if (err instanceof OutputError) return "output";
-  if (err instanceof CredentialsFileError) return "config";
+  if (err instanceof CredentialsError) return "config";
   return "cli";
 }
 
@@ -410,7 +407,7 @@ export async function run(argv: string[], deps: CliDeps = defaultDeps): Promise<
   // program name is dropped, so both work (no command is named like the program).
   if (argv[0] === LOG_PROGRAM) argv = argv.slice(1);
   // The log replaces the secrets of the run in every message, in either format —
-  // including a credential that `action()` adds later through `deps.redact`.
+  // including a credential that `action()` adds later through `deps.addSecret`.
   deps = withRedactedOutput(deps, argv);
   try {
     // buildProgram is inside the try so that anything it throws is mapped to an
@@ -461,13 +458,11 @@ export async function run(argv: string[], deps: CliDeps = defaultDeps): Promise<
       // takes no credentials (`hello` — a 401/403 there is a wrong --base-url or
       // a proxy, not a login problem).
       if (err.isAuthError && err.credentialsSent === true) {
-        log.info("api", "check your credentials (--token or --username/--password, or the ones stored with `regstat config`).");
+        log.info("api", "check your credentials (the flags, the REGIONALSTATISTIK_* variables, a mounted file, or the ones stored with `regstat config`).");
       } else if (err.isAuthError && err.credentialsSent === false) {
         log.info(
           "api",
-          "GENESIS refused the request without credentials. Set --token (env REGIONALSTATISTIK_API_TOKEN) " +
-            "or --username/--password (env REGIONALSTATISTIK_USERNAME / REGIONALSTATISTIK_PASSWORD), " +
-            "or store them once with `regstat config set token` (or `username` and `password`).",
+          `GENESIS refused the request without credentials. ${GIVE_CREDENTIALS_HINT}`,
         );
       }
       // Map "object not found" (logical 90 / HTTP 404) to a distinct exit code.

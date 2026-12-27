@@ -15,10 +15,7 @@ import { LANGUAGES, MAX_PAGELENGTH } from "@maschinenlesbar.org/regionalstatisti
 import {
   parseIntArg,
   parseBoundedInt,
-  CREDENTIAL_ENV,
   parseHeaderValue,
-  parsePassword,
-  parseSecret,
   parseOutputPath,
   parseBaseUrl,
 } from "./shared.js";
@@ -28,7 +25,8 @@ import { registerCatalogueCommands } from "./commands/catalogue.js";
 import { registerMetadataCommands } from "./commands/metadata.js";
 import { registerDataCommands } from "./commands/data.js";
 import { registerConfigCommands } from "./commands/config.js";
-import { CredentialStore } from "./credentials.js";
+import { CredentialStore, readSecretFrom } from "./credentials.js";
+import { addLoginOptions, readPipedFrom } from "./login.js";
 import { DEFAULT_LOG_FORMAT, logFormatProblem } from "./log.js";
 
 /**
@@ -51,31 +49,17 @@ export const VERSION = readVersion();
 
 /** Default dependencies: real client + real stdout/stderr/filesystem + real env. */
 export const defaultDeps: CliDeps = {
-  io: defaultIO,
+  io: {
+    ...defaultIO,
+    readSecret: (prompt) => readSecretFrom(process.stdin, process.stderr, prompt),
+    readPiped: () => readPipedFrom(process.stdin),
+  },
   createClient: (options) => new RegionalstatistikClient(options),
   env: process.env,
   credentials: () => CredentialStore.fromEnv(process.env),
   // In a container: the memory and pids limits (cgroup), for action()'s checks.
   limits: () => readContainerLimits(),
 };
-
-/**
- * Read a credential env var. A missing, empty, or whitespace-only value is
- * treated as unset (returns undefined) so it never seeds a blank credential; any
- * other value is used exactly as set (never trimmed into a different credential).
- *
- * The value is NOT validated here: env values are seeded via setOptionValue,
- * which skips commander's value-parsers, and a malformed one must not break
- * `--help`, `--version`, `hello` or a run whose flag overrides it. `action()`
- * (shared.ts) checks an env credential with parseCredential only when the
- * command is about to send it, and names the variable — never its value.
- */
-function readEnv(env: Record<string, string | undefined>, name: string): string | undefined {
-  const raw = env[name];
-  if (typeof raw !== "string") return undefined;
-  if (raw.trim().length === 0) return undefined;
-  return raw;
-}
 
 /** commander value-parser for `--log-format`. */
 function parseLogFormat(value: string): string {
@@ -92,17 +76,14 @@ export function buildProgram(deps: CliDeps = defaultDeps): Command {
     .description(
       "CLI for the Regionaldatenbank Deutschland GENESIS REST API " +
         "(https://www.regionalstatistik.de) — official statistics of the Bund and " +
-        "Länder down to Kreis and Gemeinde level. Needs a free account: pass " +
-        "--username/--password (env REGIONALSTATISTIK_USERNAME / REGIONALSTATISTIK_PASSWORD) " +
-        "or --token (env REGIONALSTATISTIK_API_TOKEN), or store them once with " +
+        "Länder down to Kreis and Gemeinde level. Needs a free account: set " +
+        "REGIONALSTATISTIK_API_TOKEN, or REGIONALSTATISTIK_USERNAME and " +
+        "REGIONALSTATISTIK_PASSWORD, or store them once with " +
         "`regstat config set token` (or `username` and `password`). Register at " +
         "https://www.regionalstatistik.de/genesis/online; `regstat hello` needs no credentials.",
     )
     .version(VERSION)
     .option("--base-url <url>", "API base URL", parseBaseUrl, "https://www.regionalstatistik.de")
-    .option("--token <token>", "GENESIS API token (env: REGIONALSTATISTIK_API_TOKEN)", parseSecret("--token <token>"))
-    .option("--username <user>", "GENESIS account username (env: REGIONALSTATISTIK_USERNAME)", parseSecret("--username <user>"))
-    .option("--password <pass>", "GENESIS account password (env: REGIONALSTATISTIK_PASSWORD)", parsePassword("--password <pass>"))
     .addOption(
       // No .default(): an omitted --language is not sent, exactly like the library,
       // and GENESIS answers in German.
@@ -139,18 +120,7 @@ export function buildProgram(deps: CliDeps = defaultDeps): Command {
     .option("--force", "overwrite the --output file if it already exists")
     .showHelpAfterError();
 
-  // Seed each credential flag from its env var (blank treated as unset).
-  // commander treats these as the option's value, which an explicit flag on the
-  // command line overrides during parse: flag > env var > unset, per field. Only
-  // when neither gives any credential does action() (shared.ts) read the login from
-  // the credentials file (`regstat config`).
-  const env = deps.env ?? process.env;
-  const tokenEnv = readEnv(env, CREDENTIAL_ENV.token);
-  const userEnv = readEnv(env, CREDENTIAL_ENV.username);
-  const passEnv = readEnv(env, CREDENTIAL_ENV.password);
-  if (tokenEnv !== undefined) program.setOptionValue("token", tokenEnv);
-  if (userEnv !== undefined) program.setOptionValue("username", userEnv);
-  if (passEnv !== undefined) program.setOptionValue("password", passEnv);
+  addLoginOptions(program, deps);
 
   registerHelloCommands(program, deps);
   registerFindCommand(program, deps);

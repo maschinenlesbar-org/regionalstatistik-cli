@@ -72,7 +72,8 @@ packages/client/src/
     client.ts    # RegionalstatistikClient — helloworld/find + catalogue/metadata/data groups
     operations.ts # the skills' use cases: fetchData / findStatistics / getFlatTable / describeObject / browseCatalogue
     zip.ts       # the files of a download's ZIP (node:zlib; bounded, no ZIP64)
-    credentials.ts # CredentialStore — the credentials file behind `regstat config` (internal)
+    credentials.ts # the credentials file, secret files, helpers, resolveCredentials (internal; the shared kit)
+    credentials-spec.ts # this API's credentials: names, variables, flags, chooseLogin (internal)
     index.ts     # the client's public surface (the library entry re-exports it)
 apps/cli/src/cli/
     io.ts        # injectable I/O + env seam (CliDeps / CliIO), the logger and the clock
@@ -244,8 +245,8 @@ What the library rejects:
   is found with `indexOf` and its scheme by walking back, so the search stays linear in a long
   argument, and at most 64 URLs are read from one argument) — and
   the whole values of `--token`/`--username`/`--password`, of the three
-  `REGIONALSTATISTIK_*` variables, of a login read from the credentials file (added
-  later through `io.redact`) and of any token-shaped argument (`looksLikeToken`) with
+  `REGIONALSTATISTIK_*` variables, of every credential found elsewhere (added
+  later through `deps.addSecret`) and of any token-shaped argument (`looksLikeToken`) with
   `***` (`redactSecrets`: whole occurrences only, values under 4 characters
   skipped), in the forms a server echoes them back in: raw, JSON-escaped (also with
   DEL, C1 and the bidi controls as stdout's JSON escapes them) and URL-encoded (`%20`, and `+` for a space
@@ -299,8 +300,7 @@ What the library rejects:
   `username` without a `password` (or the reverse) throws at construction —
   `Invalid credentials: Provide both username and password (or a token).` A lone
   username used to go out in the token's wire format, a lone password was dropped.
-  The CLI's `resolveCredentials` keeps only the flag > env precedence; `action()`
-  builds the client first and rewords this error with the flags and env vars.
+  The apps refuse it first (`chooseLogin`), naming the flags and variables.
 - **No credentials for an account-only endpoint** (`credentialsRequiredProblem`):
   `find()`, `catalogue.*`, `metadata.*` and `data.*` reject before any request
   when the client has no credentials (a blank one counts as none) —
@@ -371,65 +371,52 @@ Same regime as destatis-genesis-cli, preserved 1:1:
   regionalstatistik Webservice page announces the SOAP shutdown as well).
 
 **Registration is mandatory (since May 2025) and free**:
-https://www.regionalstatistik.de/genesis/online. The CLI resolves credentials
-with precedence **flag > env > unset** (`--username`/`--password` seeded from
-`REGIONALSTATISTIK_USERNAME`/`REGIONALSTATISTIK_PASSWORD`, `--token` from
-`REGIONALSTATISTIK_API_TOKEN`, in `program.ts`; values checked by the library's
-`credentialProblem`, precedence in `shared.ts:resolveCredentials`). A token wins over username/password, except
-that a `--username`/`--password` *flag* beats an env-only token (commander's
-value source tells flag from env), and `action()` then says so on stderr
-(`noteEnvTokenSetAside`: `INFO  [regstat.cli] the token from REGIONALSTATISTIK_API_TOKEN is not
-used: …`, the flag named, no value), before any pair error. Fields mix: `--username`
-from a flag takes its password from `REGIONALSTATISTIK_PASSWORD` (flag wins per
-field, by decision of 2026-10-06); supplying only one of username/password is
-rejected by the library (see above) and reworded by the CLI with the flags (exit 2),
-naming the half that was set and where (`Set: REGIONALSTATISTIK_USERNAME only.`) and,
-when the credentials file holds a login, that it was set aside. Flag values are checked by their parser
-(`parseCredential`, the library's `credentialProblem`); an env value is seeded unchecked and validated in
-`shared.ts:action()` only when the command is about to send it, so a malformed
-env var never breaks `--help`, `--version`, `hello` or a run whose flag
-overrides it. `--password` has its own parser (`parsePassword`): a value that
-starts with `--` is a usage error naming `REGIONALSTATISTIK_PASSWORD`, because
-commander takes the next argument as the value of an option that needs one and
-`--password --compact` used to send `--compact` (decision of 2026-10-06; CLI only —
-argv is where the ambiguity is, the library and the env var take any password). No
-credential is ever bundled.
+https://www.regionalstatistik.de/genesis/online. The CLI finds the login as follows;
+no credential is ever bundled.
 
-The third source is the **credentials file**, written by the CLI only; its store lives with the
-client as an internal module, so the MCP server can read it too:
-`packages/client/src/credentials.ts` (`CredentialStore`, the same mechanism as openka-cli's `ka
-config` and dip-bundestag-cli's `dip config`, not part of the library's public surface;
-`apps/cli/src/cli/credentials.ts` re-exports it) and `regstat config set|get|unset|list`
-(`apps/cli/src/cli/commands/config.ts`, names `token`, `username`, `password`). The file is
-`$XDG_CONFIG_HOME/regionalstatistik/credentials` (else
-`$HOME/.config/regionalstatistik/credentials`): JSON, mode 0600 in a 0700 directory,
-replaced atomically (temp file + rename) by one writer at a time (`set`/`unset` hold
-`credentials.lock`: exclusive create, retried for 2 s, taken over after 30 s); a link, another user's file or one others can
-read is refused with a `RegionalstatistikError` (exit 1) naming the fix (`chmod 600`; for a link, the
-file itself in its place or `regstat config set` again). It reaches
-the CLI through `CliDeps.credentials`, which only `defaultDeps` sets, so a test that
-does not ask for one never reads the user's file. `action()` reads it only for a
-command that sends credentials (not `hello`) and only when **no** flag and no env var
-gives any credential (`storedCredentials`): a login is never pieced together from two
-places, and a problem with the file never stands in the way of a login given another
-way. From the file the usual rules hold — a token wins over username/password; half a
-pair is a usage error naming the missing half; each value must pass the library's
-`credentialProblem` (named, never shown) — and the values are handed to
-`io.redact`, so they are kept out of the output like env credentials; `config get` and
-`config set` do the same with the value they read. `config set`
-reads through `CliIO.readSecret` (`readSecretFrom`: raw mode without echo on a terminal,
-the whole input from a pipe, at most 64 KiB either way: `MAX_SECRET_BYTES`), never from
-argv (excess arguments are refused without being repeated). On a terminal it drops
-escape sequences (arrow keys, bracketed-paste markers), keeps every other character
-and refuses a paste with more after its first line break; only line ends are dropped, and the value must pass
-`credentialValueProblem` (not blank, no control character) and `credentialProblem` —
-spaces inside are allowed, since a password may hold them, and a password starting with
-`--` is fine (the `parsePassword` ambiguity exists only in argv). `config get` and
-`list` (and the record `set` logs) mask a value as `abcd…wxyz` only from 20 characters
-(`maskCredential(value, name)`), and as `****` below that and for a password, whatever
-its length. `config get --reveal` prints the value as stored, through `io.outRaw` (stdout
-without the run's redaction): a credential from a flag or variable that occurs in the
-stored value would otherwise hand a script a wrong value with exit 0.
+Finding the login is the apps' job, with one function of the client, `resolveCredentials`
+([`credentials.ts`](packages/client/src/credentials.ts), internal, not part of the library's public
+surface), so that the CLI and the MCP server agree. Precedence: *command line > environment variable or its `_FILE` > `$CREDENTIALS_DIRECTORY` > credentials file > none*. The first source that gives
+any credential is used, and the later ones are not even read; a flag, a variable and a `_FILE` count as
+one source, the run itself, and the earlier one wins per credential, so `--username` combines with
+`REGIONALSTATISTIK_PASSWORD`. A value that cannot be used is an error naming its source, never a reason to try the
+next. What differs per API (names, variables, the rule for a value, which flags take a secret) and the
+rule for one login (`chooseLogin`) are in
+[`credentials-spec.ts`](packages/client/src/credentials-spec.ts), read by the CLI and the server; the
+rest is the workspace's shared kit, the same file in every CLI that needs a credential.
+
+A token wins over a username and password of the same source, except that one of those on the command
+line beats a token from the environment (`setsTokenAside`), and `action()` then says so on stderr
+(`chooseAndNote` in `shared.ts`: `INFO  [regstat.cli] the token from
+REGIONALSTATISTIK_API_TOKEN is not used: …`, the flag named, no value), before any pair error. Half a
+pair is a usage error naming the half that was set, as in the library (see above). `hello` looks for no
+login at all, so a malformed variable never breaks the check used to debug it.
+
+- **The credentials file** (`regstat config`): JSON of name → value or `{ "helper": "<command>" }`,
+  0600 in a 0700 directory, replaced atomically under a lock. It reaches the CLI through
+  `CliDeps.credentials`, which only `defaultDeps` sets, and the server only when it runs from its
+  bin: a test never reads a user's file.
+- **A `_FILE` or systemd credential** is a regular file of at most 4 KiB, in UTF-8, one trailing line
+  break dropped. Its owner and mode are not checked: an orchestrator mounts it as root's, 0444, or
+  through a link.
+- **A helper** runs through `/bin/sh -c` without stdin, 60 s at most; the first line counts. Only one
+  the user stored is ever run; nothing here asks a keychain by itself. Its stderr goes to the terminal
+  in the CLI, nowhere in the server, whose stderr is the log.
+- **Secrets**: a value is handed to `CliDeps.addSecret` before it is checked, and replaced in every
+  record from then on, a server's echo of it included.
+- **Argv**: `--token` and `--password` are `argv: "deprecated"` in the spec: they work and log a WARN
+  record of `regstat.config`; `"refused"` is the next step. `--token-stdin` and `--password-stdin`
+  (`apps/cli/src/cli/login.ts`, through `CliIO.readPiped`) read the secret from a pipe; stdin holds one
+  value, so not both.
+- **`config set`** reads through `CliIO.readSecret` (`readSecretFrom` in the CLI's `credentials.ts`:
+  raw mode without echo on a terminal, the whole input from a pipe, at most 64 KiB either way), never
+  from argv. On a terminal it drops escape sequences (arrow keys, bracketed-paste markers), keeps
+  every other character and refuses a paste with more after its first line break. A value is stored
+  exactly as given: spaces and tabs inside are allowed, a control character or a line break is not.
+- **Masking**: `config get` and `list` (and the record `set` logs) mask a value as `abcd…wxyz` only from
+  20 characters, and as `****` below that and for a password, whatever its length. `config get --reveal`
+  prints the value as stored, through `io.outRaw` (stdout without the run's redaction): a credential
+  that occurs in the stored value would otherwise hand a script a wrong value with exit 0.
 
 Answers are decoded by the charset their `Content-Type` names (`decodeBody`,
 `TextDecoder`; UTF-8 when none, a byte-order mark dropped); an unknown label is a
@@ -769,8 +756,10 @@ without `//` and the host refused, never echoing the password; requests to the p
 stdout's redaction linear), P30 `-o` links (`--force` follows no other user's link in a shared
 directory; EACCES isn't "exists"; a stream is checked on its descriptor; the owners injected
 through `nodeFilesFor`, the adapter maps the body's `files` onto CliIO's `-o` members and writes a
-`data tablefile` download, whose bytes are written as they came) and P31 the release pipeline
-(three jobs, the SBOM tool locked in `tools/sbom`). The kit puts the credential of P28 and P29 in
+`data tablefile` download, whose bytes are written as they came), P31 the release pipeline
+(three jobs, the SBOM tool locked in `tools/sbom`) and P33 the credentials file and the other sources of the login (which one a run sends; `config`
+never takes or repeats a value from argv; a refused file; no secret in a record or in `--help`;
+helpers, fake ones only). The kit puts the credential of P28 and P29 in
 the base URL's userinfo, which this client refuses: their adapters move it to the login it stands
 for (`withLogin`, `argvWithLogin` in `apps/cli/test/helpers.ts`: `https://alice:pw@host` is the
 user alice with the password pw, `https://TOKEN@host` the token; without one a made-up token,
@@ -815,9 +804,10 @@ host's paths (lowercase `/genesisws/rest/2020`), with the regional dimension add
 **The login.** The kit's credentials hook (`apps/mcp/src/mcp/credentials.ts`) asks `api.ts`'s
 `findCredentials` once, at the first tool call that needs the client, and builds the client with
 what it returns. `findCredentials` takes the login from the server's environment
-(`REGIONALSTATISTIK_API_TOKEN`, or `REGIONALSTATISTIK_USERNAME` and `REGIONALSTATISTIK_PASSWORD`),
-else (only when the server runs from its bin, never in a test) from the credentials file through the
-client's `CredentialStore`. Each source is used whole: half a pair, or a half from each place is the
+(`REGIONALSTATISTIK_API_TOKEN`, or `REGIONALSTATISTIK_USERNAME` and `REGIONALSTATISTIK_PASSWORD`, or
+their `_FILE` forms), else from `$CREDENTIALS_DIRECTORY`, else (only when the server runs from its bin,
+never in a test) from the credentials file: the client's `resolveCredentials`, with the CLI's
+`chooseLogin`. Each source is used whole: half a pair, or a half from each source is the
 call's error naming the fix, as in the CLI; a token together with a username or password is refused
 too, where the CLI lets the token win (the server is configured once; one login, never a silent
 pick). A value no header can carry (the library's `credentialProblem`) is an error naming where it
@@ -964,14 +954,13 @@ forge another one or steer the terminal. Before that a lone surrogate (half a
 character, which jq rejects, stopping the whole stream) becomes U+FFFD (`toWellFormed`),
 and a message longer than `MAX_RECORD_MESSAGE` (4000 characters, exported) is cut at a
 code point and ends in `… (N more characters)`. The areas are `cli` (usage errors, commander's messages, validation errors, the
-warning about a credential on the command line, the note that an env token was set aside,
-unexpected errors), `api` (GENESIS's answers: its error answers and the credentials
+note that an env token was set aside, unexpected errors), `api` (GENESIS's answers: its error answers and the credentials
 hints, and a malformed answer, a `RegionalstatistikParseError`: bad JSON, the wrong
 shape, an empty body, an unknown charset, an HTML page instead of a file, a login check
 that confirms nothing), `http` (the
-connection: network errors, the cleartext warning), `config` (the credentials file:
-what `regstat config set|unset|list` did, and every failure to read, write or use the
-file — a `CredentialsFileError`, exit 1 — whether `config` or a command that needs the
+connection: network errors, the cleartext warning), `config` (the credentials:
+what `regstat config set|unset|list` did, the warning about a deprecated flag, and every failure to read, write or use the
+file — a `CredentialsError`, exit 1 — whether `config` or a command that needs the
 login read it; a usage error of `config`, such as a refused name or value, stays `cli`)
 and
 `output` (the `-o` file written, `Wrote N bytes …`; an answer that can't be printed, an
@@ -1013,7 +1002,7 @@ command) an ERROR "missing command: `regstat catalogue <subcommand>`" before tha
 so every failed run has an ERROR record (`writeCommanderErr`). The log is built with the
 run's redaction (`withRedactedOutput`), which replaces a secret in the message only, before it is
 escaped: the frame is never touched, and a secret is kept out of the log in either
-format — a login read later from the credentials file too, because `io.redact` extends
+format — a login read later from the credentials file too, because `deps.addSecret` extends
 that same redaction. `CliDeps.now` makes the timestamps testable. stdout carries data
 only; the `config set` prompt is not a record, and the only raw line on stderr. What
 happens outside `run()` is logged too, through `processLogger(argv)` (the format argv

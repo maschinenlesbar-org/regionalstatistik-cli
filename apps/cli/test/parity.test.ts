@@ -666,7 +666,7 @@ test("parity #5: the CLI keeps its flag hint for an embedded credential", async 
     lib: async () => undefined,
   });
   assert.equal(p.cli.code, 2);
-  assert.match(p.cli.err, /Must not embed credentials \(user:pass@host\)\. Use --token or --username\/--password\./);
+  assert.match(p.cli.err, /Must not embed credentials \(user:pass@host\)\. Use --token-stdin, or --username with --password-stdin\./);
 });
 
 test("parity #5 control: a base URL with a path prefix sends the identical request", async () => {
@@ -682,7 +682,7 @@ test("parity #5 control: a base URL with a path prefix sends the identical reque
 // ---- Finding 2 (PAT-7): username and password come as a pair --------------------------
 
 const PAIR_CLI =
-  /^ERROR \[regstat\.cli\] Provide BOTH --username and --password \(or use --token\)\. Env: REGIONALSTATISTIK_USERNAME \+ REGIONALSTATISTIK_PASSWORD, or REGIONALSTATISTIK_API_TOKEN\. Set: (--username|--password|REGIONALSTATISTIK_USERNAME|REGIONALSTATISTIK_PASSWORD) only\.$/m;
+  /^ERROR \[regstat\.cli\] A login is a username and a password, or a token\. Set: (--username|--password|REGIONALSTATISTIK_USERNAME|REGIONALSTATISTIK_PASSWORD) only; the (username|password) is missing\./m;
 const PAIR_LIB = /^Invalid credentials: Provide both username and password \(or a token\)\.$/;
 
 const pairCases: Array<{
@@ -759,7 +759,7 @@ test("parity #2 control: a username/password pair sends the identical request", 
 // ---- Finding 11 (PAT-7): which endpoints need credentials ------------------------------
 
 const NEEDS_CLI =
-  /^ERROR \[regstat\.cli\] This command needs credentials\. Set --username\/--password \(env REGIONALSTATISTIK_USERNAME \/ REGIONALSTATISTIK_PASSWORD\) or --token \(env REGIONALSTATISTIK_API_TOKEN\)\. Or store them once with `regstat config set token` \(or `username` and `password`\)\. A free account is available at https:\/\/www\.regionalstatistik\.de\/genesis\/online\.$/m;
+  /^ERROR \[regstat\.cli\] This command needs credentials\. Set REGIONALSTATISTIK_API_TOKEN, or REGIONALSTATISTIK_USERNAME and REGIONALSTATISTIK_PASSWORD \(or pass --token-stdin, or --username with --password-stdin\), or store them once with `regstat config set token` \(or `username` and `password`\)\. A free account is available at https:\/\/www\.regionalstatistik\.de\/genesis\/online\.$/m;
 const NEEDS_LIB = /^Invalid credentials: This endpoint needs an account \(a token, or a username and password\)\.$/;
 
 const noCredCases: Array<{

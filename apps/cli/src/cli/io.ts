@@ -98,12 +98,10 @@ export interface CliIO {
    */
   readSecret?(prompt: string): Promise<string>;
   /**
-   * Keep these values out of everything printed from here on, like the secrets of
-   * the command line and the environment (`run()` sets it; `action()` calls it for a
-   * login read from the credentials file, and `config get` and `config set` for the
-   * value they read).
+   * The whole of stdin for `--password-stdin` and `--token-stdin`, one trailing line break
+   * dropped; undefined when nothing is piped in (a terminal).
    */
-  redact?(secrets: readonly string[]): void;
+  readPiped?(): Promise<string | undefined>;
 }
 
 export interface CliDeps {
@@ -118,12 +116,18 @@ export interface CliDeps {
    */
   env?: Record<string, string | undefined>;
   /**
-   * The credentials file (`regstat config`), consulted for the login when neither a
-   * flag nor an environment variable gives any credential. Optional: deps without it —
+   * The credentials file (`regstat config`), consulted for the login when no earlier
+   * source gives any credential. Optional: deps without it —
    * every test that does not ask for it — never read a credentials file, the user's
    * least of all.
    */
   credentials?: () => CredentialStore;
+  /**
+   * Keep `value` out of everything printed from here on (`***`), like the secrets of the command
+   * line and the environment. `run()` sets it; `action()` calls it for every credential it finds, and
+   * `config get` and `config set` for the value they read.
+   */
+  addSecret?(value: string): void;
   /**
    * Where diagnostics go: one record per line on stderr, in the `--log-format`
    * (`log.ts`). `run()` sets it from argv; deps without it log text through `io.err`.
@@ -318,7 +322,6 @@ export function nodeFilesFor(owners: LinkOwners = processOwners): OutputFiles {
 export const nodeFiles: OutputFiles = nodeFilesFor();
 
 export const defaultIO: CliIO = {
-  readSecret: (prompt) => readSecretFrom(process.stdin, process.stderr, prompt),
   out: (text) => stdoutData(text + "\n"),
   // A record never lands inside the data when both streams share a pipe.
   err: stderrLine,
@@ -599,119 +602,6 @@ function writeAll(fd: number, data: Buffer): void {
       Atomics.wait(pause, 0, 0, 5);
     }
   }
-}
-
-/**
- * The longest secret `readSecretFrom` takes (64 KiB). Reading stops beyond it, so an
- * endless input (`< /dev/zero`) cannot grow memory without bound, and a value that
- * could never be sent as a header is not stored.
- */
-export const MAX_SECRET_BYTES = 64 * 1024;
-
-/**
- * True when `rest`, what followed a line break `brk` in the same read, holds more than
- * the LF of a CR LF and escape sequences (a bracketed-paste end marker).
- */
-function moreAfterLineBreak(rest: string, brk: string): boolean {
-  const tail = brk === "\r" && rest.startsWith("\n") ? rest.slice(1) : rest;
-  // Built from char codes, so the source stays free of control bytes.
-  const esc = String.fromCharCode(0x1b);
-  const sequences = new RegExp(`${esc}\\[[0-?]*[ -/]*[@-~]|${esc}O.|${esc}`, "g");
-  return tail.replace(sequences, "") !== "";
-}
-
-/** The refusal of a secret longer than `MAX_SECRET_BYTES`. */
-function secretTooLong(): RegionalstatistikUsageError {
-  return new RegionalstatistikUsageError("The value is longer than 64 KiB; nothing was stored.");
-}
-
-/**
- * `CliIO.readSecret` over real streams. From a pipe or a file (`< token.txt`,
- * `printf %s "$TOKEN" | regstat config set token`) the whole input, one trailing
- * newline dropped. On a terminal the input is read in raw mode, so nothing is echoed:
- * Enter ends it, Backspace takes a character back, Ctrl-C stops (nothing stored) and
- * Ctrl-D ends it like Enter. Escape sequences (arrow keys, bracketed-paste markers) are
- * dropped; any other character is kept, so `config set` refuses what it would refuse
- * from a pipe; a paste with more after its first line break is refused. Either way a
- * value longer than `MAX_SECRET_BYTES` is refused (`RegionalstatistikUsageError`), and reading
- * stops there.
- */
-export async function readSecretFrom(
-  stdin: NodeJS.ReadStream | NodeJS.ReadableStream,
-  stderr: Pick<NodeJS.WriteStream, "write">,
-  prompt: string,
-): Promise<string> {
-  const tty = stdin as NodeJS.ReadStream;
-  if (tty.isTTY !== true || typeof tty.setRawMode !== "function") {
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    for await (const chunk of stdin) {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
-      chunks.push(buffer);
-      bytes += buffer.length;
-      // Room for the line break that is dropped below; leaving the loop destroys the stream.
-      if (bytes > MAX_SECRET_BYTES + 2) throw secretTooLong();
-    }
-    const value = Buffer.concat(chunks).toString("utf8").replace(/\r?\n$/, "");
-    if (Buffer.byteLength(value) > MAX_SECRET_BYTES) throw secretTooLong();
-    return value;
-  }
-  stderr.write(prompt);
-  return new Promise((resolve, reject) => {
-    let value = "";
-    // Where an escape sequence stands, across reads: after ESC, inside a CSI (`ESC [`
-    // parameters… final, bracketed-paste markers included), before SS3's final (`ESC O x`).
-    let escape: "none" | "esc" | "csi" | "ss3" = "none";
-    const finish = (error?: Error): void => {
-      tty.removeListener("data", onData);
-      tty.setRawMode(false);
-      tty.pause();
-      stderr.write("\n");
-      if (error === undefined) resolve(value);
-      else reject(error);
-    };
-    const onData = (chunk: Buffer | string): void => {
-      const chars = [...chunk.toString()];
-      for (const [i, ch] of chars.entries()) {
-        // An arrow key or a paste marker is a keystroke, not part of the value.
-        if (escape === "csi") {
-          if (ch >= "@" && ch <= "~") escape = "none";
-          continue;
-        }
-        if (escape === "ss3") {
-          escape = "none";
-          continue;
-        }
-        if (escape === "esc") {
-          escape = ch === "[" ? "csi" : ch === "O" ? "ss3" : "none";
-          if (escape !== "none") continue;
-        }
-        if (ch === "\u001b") {
-          escape = "esc";
-          continue;
-        }
-        if (ch === "\r" || ch === "\n") {
-          // A paste with more after its first line break: storing the first line alone
-          // would keep a value the user did not mean, and leave the rest to the shell.
-          if (moreAfterLineBreak(chars.slice(i + 1).join(""), ch)) {
-            return finish(new RegionalstatistikUsageError("The value holds a line break; nothing was stored."));
-          }
-          return finish();
-        }
-        if (ch === "\u0004") return finish();
-        if (ch === "\u0003") return finish(new RegionalstatistikError("Interrupted; nothing was stored."));
-        if (ch === "\u007f" || ch === "\b") value = [...value].slice(0, -1).join("");
-        // Any other character is kept, a tab (a password may hold one) or a control
-        // character included, so the value is refused as the same input from a pipe is,
-        // not silently changed.
-        else value += ch;
-        if (value.length > MAX_SECRET_BYTES) return finish(secretTooLong());
-      }
-    };
-    tty.setRawMode(true);
-    tty.resume();
-    tty.on("data", onData);
-  });
 }
 
 /** What `exitOnSignalsAsPid1` needs of the process. */

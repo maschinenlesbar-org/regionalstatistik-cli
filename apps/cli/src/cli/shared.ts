@@ -6,7 +6,8 @@ import { constants } from "node:buffer";
 import type { Command } from "commander";
 import { InvalidArgumentError } from "commander";
 import { OutputError, OutputRefusedError, isDirectoryMessage, logOf, reasonOf, refuseOverwrite, type CliDeps, type FileState } from "./io.js";
-import { CredentialsFileError, type CredentialStore } from "./credentials.js";
+import { chooseLogin, setsTokenAside } from "./credentials.js";
+import { resolveLogin } from "./login.js";
 import { pidsProblem, responseCapFor } from "./limits.js";
 import { cleartextProblem, DEFAULT_BASE_URL, isBidiControl, type RawResponse, type RetryEvent } from "@maschinenlesbar.org/regionalstatistik-client/internal/engine";
 import type { RegionalstatistikClientOptions } from "@maschinenlesbar.org/regionalstatistik-client/internal/client";
@@ -20,8 +21,6 @@ import {
 import {
   BASE_URL_USERINFO_PROBLEM,
   baseUrlProblem,
-  CREDENTIAL_PAIR_PROBLEM,
-  credentialProblem,
   CREDENTIALS_REQUIRED_PROBLEM,
   headerValueProblem,
   intRangeProblem,
@@ -36,9 +35,6 @@ import type { Language } from "@maschinenlesbar.org/regionalstatistik-client/int
 
 /** The container can't run the CLI as it is limited (limits.ts): an ERROR record of the cli area and exit 1. */
 export class EnvironmentError extends RegionalstatistikError {}
-
-/** The names the login is stored under in the credentials file (`regstat config set token`). */
-export const CREDENTIAL_NAMES = ["token", "username", "password"] as const;
 
 /**
  * commander value-parser: a non-negative integer in plain decimal notation.
@@ -127,7 +123,7 @@ export function parseList(value: string): string {
 export function parseBaseUrl(value: string): string {
   const reason = baseUrlProblem(value);
   if (reason === BASE_URL_USERINFO_PROBLEM) {
-    throw new InvalidArgumentError(`${reason} Use --token or --username/--password.`);
+    throw new InvalidArgumentError(`${reason} Use --token-stdin, or --username with --password-stdin.`);
   }
   if (reason !== undefined) throw new InvalidArgumentError(reason);
   return value;
@@ -144,55 +140,6 @@ export function parseHeaderValue(value: string): string {
 }
 
 /**
- * commander value-parser for a credential (`--token`, `--username`,
- * `--password`, and the env vars): the library's `credentialProblem` — a valid
- * header value with no leading or trailing whitespace. A blank credential flag
- * is refused too (a blank `--token ""` silently cancelled a valid env token).
- */
-export function parseCredential(value: string): string {
-  return check(value, credentialProblem);
-}
-
-/**
- * Build the commander value-parser for a secret flag (`--token`, `--username`,
- * `--password`): the library's `credentialProblem`, like {@link parseCredential},
- * but a rejection never repeats the value. Commander words an `InvalidArgumentError`
- * as `option '--password <pass>' argument '<the value>' is invalid`, which put a
- * password pasted with a trailing space on stderr; this parser throws a
- * `RegionalstatistikUsageError` naming the flag and the reason only (exit 2 all the same).
- */
-export function parseSecret(flags: string): (value: string) => string {
-  return (value: string) => {
-    const reason = credentialProblem(value);
-    if (reason !== undefined) throw new RegionalstatistikUsageError(`option '${flags}' is invalid: ${reason}`);
-    return value;
-  };
-}
-
-/**
- * commander value-parser for `--password`: {@link parseSecret}, and a value that
- * starts with `--` is refused. Commander takes the next argument as the value of an
- * option that needs one, so `--password --compact logincheck` sent `--compact` as
- * the password: such a value is almost always a missing password that swallowed
- * the next option. The usage error names neither value and points to
- * `REGIONALSTATISTIK_PASSWORD` for a password that really starts with `--` (the
- * environment has no such ambiguity, and the library takes any password).
- */
-export function parsePassword(flags: string): (value: string) => string {
-  const secret = parseSecret(flags);
-  return (value: string) => {
-    if (value.startsWith("--")) {
-      throw new RegionalstatistikUsageError(
-        `option '${flags}' is invalid: the value starts with "--", so the password is probably missing ` +
-          `and the next option was taken as the password. A password that really starts with "--" goes in ` +
-          `${CREDENTIAL_ENV.password} instead.`,
-      );
-    }
-    return secret(value);
-  };
-}
-
-/**
  * Build a commander value-parser for an integer constrained to [min, max]: the
  * string is parsed here, the range is the library's rule (`intRangeProblem`).
  */
@@ -203,9 +150,6 @@ export function parseBoundedInt(min: number, max: number): (value: string) => nu
 
 export interface GlobalOptions {
   baseUrl?: string;
-  token?: string;
-  username?: string;
-  password?: string;
   language?: Language;
   pagelength?: number;
   timeout?: number;
@@ -217,123 +161,23 @@ export interface GlobalOptions {
   force?: boolean;
 }
 
-/** A non-blank string option value, unchanged; undefined otherwise. */
-function nonBlank(value: string | undefined): string | undefined {
-  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
-}
+/** The login a run sends, or nothing. */
+export type Login = Pick<RegionalstatistikClientOptions, "token" | "username" | "password">;
 
-/** Credentials resolved from the global options (flags already seeded from env). */
-export interface ResolvedCredentials {
-  token?: string;
-  username?: string;
-  password?: string;
-  /** True when a usable credential (a token, or a username+password pair) is present. */
-  present: boolean;
-}
+/** How to give a login, for the messages. */
+export const GIVE_CREDENTIALS_HINT =
+  "Set REGIONALSTATISTIK_API_TOKEN, or REGIONALSTATISTIK_USERNAME and REGIONALSTATISTIK_PASSWORD " +
+  "(or pass --token-stdin, or --username with --password-stdin), " +
+  "or store them once with `regstat config set token` (or `username` and `password`).";
 
-/** The env var behind each credential option. */
-export const CREDENTIAL_ENV = {
-  token: "REGIONALSTATISTIK_API_TOKEN",
-  username: "REGIONALSTATISTIK_USERNAME",
-  password: "REGIONALSTATISTIK_PASSWORD",
-} as const;
-
-/** Which credential options were given as flags on the command line (not seeded from env). */
-export interface CredentialSources {
-  token?: boolean;
-  username?: boolean;
-  password?: boolean;
-}
-
-/**
- * Resolve the credential flags into a normalized form. A token wins over
- * username/password — except that a `--username`/`--password` **flag** beats a
- * token that only came from `REGIONALSTATISTIK_API_TOKEN`: the account named on
- * the command line is the one the user means, so an env token must not silently
- * authenticate as someone else. (An explicit `--token` flag still wins.)
- * Precedence only: a lone username or password is passed on as is, and the
- * library's pair rule rejects it when the client is built (see {@link action}).
- * No credentials at all is allowed here — the library rejects an account-only
- * call without them, and {@link action} rewords that error.
- */
-export function resolveCredentials(
-  global: GlobalOptions,
-  fromCli: CredentialSources = {},
-): ResolvedCredentials {
-  const pairFromCli = !fromCli.token && (fromCli.username === true || fromCli.password === true);
-  const token = pairFromCli ? undefined : nonBlank(global.token);
-  if (token) return { token, present: true };
-
-  const username = nonBlank(global.username);
-  const password = nonBlank(global.password);
-  return {
-    ...(username !== undefined ? { username } : {}),
-    ...(password !== undefined ? { password } : {}),
-    present: username !== undefined && password !== undefined,
-  };
-}
-
-/**
- * Whether the credentials file holds any part of a login, for a message about a half
- * login given another way: the user who stored one believes it is in effect. Only the
- * names are looked at; a file that cannot be read counts as holding none (the run
- * fails on the half login anyway, and the file is not what it needed).
- */
-function holdsStoredLogin(deps: CliDeps): boolean {
-  if (deps.credentials === undefined) return false;
-  try {
-    return deps.credentials().names().some((name) => (CREDENTIAL_NAMES as readonly string[]).includes(name));
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Build the client, rewording the library's credential-pair error with the
- * flags and env vars that supply the pair. `setBy` names the flag or variable that
- * gave the half (`--username`, `REGIONALSTATISTIK_PASSWORD`): the message says so, and,
- * when the credentials file holds a login, that it was set aside because of it.
- */
-function createClient(
-  deps: CliDeps,
-  options: RegionalstatistikClientOptions,
-  setBy: readonly string[] = [],
-): ReturnType<CliDeps["createClient"]> {
-  try {
-    return deps.createClient(options);
-  } catch (err) {
-    if (err instanceof RegionalstatistikValidationError && err.message.endsWith(CREDENTIAL_PAIR_PROBLEM)) {
-      throw new RegionalstatistikUsageError(
-        "Provide BOTH --username and --password (or use --token). " +
-          "Env: REGIONALSTATISTIK_USERNAME + REGIONALSTATISTIK_PASSWORD, or REGIONALSTATISTIK_API_TOKEN." +
-          (setBy.length === 0
-            ? ""
-            : ` Set: ${setBy.join(", ")} only.` +
-              (holdsStoredLogin(deps)
-                ? " A login is stored in the credentials file, but it is not read while a flag or a REGIONALSTATISTIK_* " +
-                  `variable gives any credential: remove ${setBy.join(" and ")} to use it.`
-                : "")),
-        { cause: err },
-      );
-    }
-    throw err;
-  }
-}
-
-/** Translate resolved global CLI options + credentials into client options. */
-export function toClientOptions(
-  global: GlobalOptions,
-  creds: ResolvedCredentials,
-): RegionalstatistikClientOptions {
-  const options: RegionalstatistikClientOptions = {};
+/** Translate resolved global CLI options and the login into client options. */
+export function toClientOptions(global: GlobalOptions, login: Login): RegionalstatistikClientOptions {
+  const options: RegionalstatistikClientOptions = { ...login };
   if (global.baseUrl !== undefined) options.baseUrl = global.baseUrl;
   if (global.timeout !== undefined) options.timeoutMs = global.timeout;
   if (global.userAgent !== undefined) options.userAgent = global.userAgent;
   if (global.maxRetries !== undefined) options.maxRetries = global.maxRetries;
   if (global.maxResponseBytes !== undefined) options.maxResponseBytes = global.maxResponseBytes;
-  if (creds.token !== undefined) options.token = creds.token;
-  if (creds.username !== undefined) options.username = creds.username;
-  if (creds.password !== undefined) options.password = creds.password;
   return options;
 }
 
@@ -583,62 +427,25 @@ export interface ActionContext {
   opts: Record<string, unknown>;
 }
 
-/** The root program: credential options and their sources live on it. */
-function rootCommand(command: Command): Command {
-  let c = command;
-  while (c.parent) c = c.parent;
-  return c;
-}
-
 /**
- * Warn (once, to stderr) when a credential arrived on the command line rather
- * than via its env var. Argv is visible in the process table (ps / /proc) and is
- * persisted in shell history, so a flag-supplied credential — especially the
- * account *password* — is exposed to other local users and to disk. The env var
- * is the preferred path (and takes effect whenever the flag is absent).
- *
- * commander records an explicit flag as source "cli"; an env value seeded via
- * setOptionValue has source undefined, so this fires only for the argv path and
- * never for the env path. The credential value itself is never printed.
+ * `chooseLogin`, saying on stderr when a user name or password on the command line sets a token from
+ * the environment aside: the run then logs in with a username and password or, with one of the two
+ * missing, fails, and without this line the user may not realise the token was not used. Names the
+ * flags and the variable, never a value. Logged before the pair is checked, so it explains that error
+ * too.
  */
-function warnArgvCredentials(deps: CliDeps, command: Command): void {
-  const root = rootCommand(command);
-  const flagged: string[] = [];
-  for (const [opt, env] of Object.entries(CREDENTIAL_ENV)) {
-    if (root.getOptionValueSource(opt) === "cli") flagged.push(`--${opt} (env ${env})`);
-  }
-  if (flagged.length > 0) {
-    logOf(deps).warn(
-      "cli",
-      `credential(s) passed on the command line are visible in the process ` +
-        `list and shell history. Prefer the environment variable(s): ${flagged.join(", ")}.`,
-    );
-  }
-}
-
-/**
- * Say on stderr when a `--username`/`--password` flag set a token from
- * `REGIONALSTATISTIK_API_TOKEN` aside (see {@link resolveCredentials}): the run then
- * logs in with a username and password, or — with `--username` alone and no
- * password anywhere — fails with the pair error, and without this line the user
- * may not realise the token was not used. Names the flag and the variable, never a
- * value. Printed before the pair check, so it explains that error too.
- */
-function noteEnvTokenSetAside(
-  deps: CliDeps,
-  global: GlobalOptions,
-  fromCli: CredentialSources,
-  creds: ResolvedCredentials,
-): void {
-  if (fromCli.token || nonBlank(global.token) === undefined || creds.token !== undefined) return;
-  const flags = [fromCli.username ? "--username" : undefined, fromCli.password ? "--password" : undefined]
-    .filter((f) => f !== undefined)
-    .join(" and ");
-  logOf(deps).info(
-    "cli",
-    `the token from ${CREDENTIAL_ENV.token} is not used: ${flags} on the command line ` +
-      "selects a username and password login (the other half may come from its environment variable).",
-  );
+function chooseAndNote(deps: CliDeps): typeof chooseLogin {
+  return (places, origin) => {
+    if (setsTokenAside(places)) {
+      const flags = [places["username"], places["password"]].flatMap((place) => (place?.kind === "flag" ? [place.where] : []));
+      logOf(deps).info(
+        "cli",
+        `the token from ${places["token"]!.where} is not used: ${flags.join(" and ")} on the command line ` +
+          "selects a username and password login (the other half may come from its environment variable).",
+      );
+    }
+    return chooseLogin(places, origin);
+  };
 }
 
 /**
@@ -649,65 +456,10 @@ function noteEnvTokenSetAside(
  * client is built and before the first request, so `--help`, `--version` and a
  * parse-time usage error never warn; stdout and the exit code are untouched.
  */
-function warnCleartext(deps: CliDeps, global: GlobalOptions, creds: ResolvedCredentials): void {
-  const secrets = creds.token !== undefined ? ["the token"] : creds.present ? ["the login"] : [];
+function warnCleartext(deps: CliDeps, global: GlobalOptions, login: Login): void {
+  const secrets = login.token !== undefined ? ["the token"] : login.username !== undefined ? ["the login"] : [];
   const problem = cleartextProblem(global.baseUrl ?? DEFAULT_BASE_URL, secrets);
   if (problem !== undefined) logOf(deps).warn("http", problem);
-}
-
-/**
- * Validate the credentials about to be sent that came from an env var. A flag
- * value was already checked by its commander parser; an env value is seeded
- * unchecked (see program.ts readEnv) so that a malformed one only fails the run
- * that would actually send it — never `--help`, `--version`, `hello` or a run
- * whose flag overrides it. The rejection names the variable, never its value.
- */
-function checkEnvCredentials(root: Command, creds: ResolvedCredentials): void {
-  for (const key of ["token", "username", "password"] as const) {
-    const value = creds[key];
-    if (value === undefined || root.getOptionValueSource(key) === "cli") continue;
-    try {
-      parseCredential(value);
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : "Value is not a valid header value.";
-      throw new RegionalstatistikUsageError(reason.replace(/^Value/, `Environment variable ${CREDENTIAL_ENV[key]}`));
-    }
-  }
-}
-
-/**
- * The login from the credentials file (`regstat config`), for a run where neither a
- * flag nor an environment variable gives any credential. The same rules as for flags
- * and env apply: a token wins over a username and password; a username without a
- * password (or the reverse) is a usage error, worded for the file. Every value is
- * checked with the library's `credentialProblem` (the file may have been edited by
- * hand) and named, never shown; the values are added to the run's redaction.
- */
-function storedCredentials(deps: CliDeps, store: CredentialStore): ResolvedCredentials {
-  const all = store.all();
-  const stored: Partial<Record<(typeof CREDENTIAL_NAMES)[number], string>> = {};
-  for (const name of CREDENTIAL_NAMES) {
-    const value = all[name];
-    if (value === undefined) continue;
-    const reason = credentialProblem(value);
-    if (reason !== undefined) {
-      throw new CredentialsFileError(
-        `The ${name} in the credentials file ${store.path} is not usable: ${reason} ` +
-          `\`regstat config set ${name}\` replaces it.`,
-      );
-    }
-    stored[name] = value;
-  }
-  deps.io.redact?.(Object.values(stored));
-  const creds = resolveCredentials(stored);
-  if (creds.token === undefined && (creds.username === undefined) !== (creds.password === undefined)) {
-    const [has, missing] = creds.username !== undefined ? ["username", "password"] : ["password", "username"];
-    throw new RegionalstatistikUsageError(
-      `The credentials file ${store.path} holds a ${has} but no ${missing}; ` +
-        `\`regstat config set ${missing}\` stores it (or store a token instead).`,
-    );
-  }
-  return creds;
 }
 
 /**
@@ -720,10 +472,7 @@ async function withCredentialsHint(body: () => Promise<void>): Promise<void> {
   } catch (err) {
     if (err instanceof RegionalstatistikValidationError && err.message.endsWith(CREDENTIALS_REQUIRED_PROBLEM)) {
       throw new RegionalstatistikUsageError(
-        "This command needs credentials. Set --username/--password " +
-          "(env REGIONALSTATISTIK_USERNAME / REGIONALSTATISTIK_PASSWORD) " +
-          "or --token (env REGIONALSTATISTIK_API_TOKEN). " +
-          "Or store them once with `regstat config set token` (or `username` and `password`). " +
+        `This command needs credentials. ${GIVE_CREDENTIALS_HINT} ` +
           "A free account is available at https://www.regionalstatistik.de/genesis/online.",
         { cause: err },
       );
@@ -769,42 +518,16 @@ export function action(
     // A command that takes no credentials (`hello`) never sends any, so they are
     // not resolved at all: a half-configured or malformed env login must not fail
     // the very connectivity check used to debug it.
-    let creds: ResolvedCredentials = { present: false };
-    // The flag or variable that gave half a login, for the pair error.
-    let setBy: string[] = [];
-    if (opts.auth !== false) {
-      const root = rootCommand(command);
-      const fromCli: CredentialSources = {
-        token: root.getOptionValueSource("token") === "cli",
-        username: root.getOptionValueSource("username") === "cli",
-        password: root.getOptionValueSource("password") === "cli",
-      };
-      const given = [global.token, global.username, global.password].some((v) => nonBlank(v) !== undefined);
-      if (!given && deps.credentials !== undefined) {
-        // flags > env vars > the credentials file (`regstat config`) > none. The file
-        // is read only here, when neither flags nor env vars give any credential, so a
-        // login is never pieced together from two places, and a problem with the file
-        // never stands in the way of a login given another way.
-        creds = storedCredentials(deps, deps.credentials());
-      } else {
-        creds = resolveCredentials(global, fromCli);
-        setBy = [
-          ...(creds.username !== undefined ? [fromCli.username ? "--username" : "REGIONALSTATISTIK_USERNAME"] : []),
-          ...(creds.password !== undefined ? [fromCli.password ? "--password" : "REGIONALSTATISTIK_PASSWORD"] : []),
-        ];
-        noteEnvTokenSetAside(deps, global, fromCli, creds);
-        checkEnvCredentials(root, creds);
-      }
-    }
-    // A half username/password pair gets the library's pair error, reworded.
-    const clientOptions = toClientOptions(global, creds);
+    // Otherwise one login from one place (`resolveCredentials`): a later source is not read when an
+    // earlier one gives any credential, so a problem with it never stands in the way.
+    const login: Login = opts.auth === false ? {} : ((await resolveLogin(deps, command, chooseAndNote(deps)))?.values ?? {});
+    const clientOptions = toClientOptions(global, login);
     if (memory !== undefined) clientOptions.maxResponseBytes = responseCapFor(memory);
     clientOptions.onRetry = (event) => logOf(deps).warn("http", retryMessage(event));
     // Text of an answer replaced with U+FFFD (invalid bytes, a lone surrogate) is never silent.
     clientOptions.onWarning = (message) => logOf(deps).warn("api", message);
-    const client = createClient(deps, clientOptions, setBy);
-    warnCleartext(deps, global, creds);
-    if (creds.present) warnArgvCredentials(deps, command);
+    const client = deps.createClient(clientOptions);
+    warnCleartext(deps, global, login);
     await withCredentialsHint(() => fn({ client, global, opts: command.opts() }, positionals));
   };
 }

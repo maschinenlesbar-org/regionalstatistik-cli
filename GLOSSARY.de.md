@@ -127,6 +127,11 @@ möglich), `()` (eingeschränkter Aussagewert), `p` (vorläufig), `r` (berichtig
   (Bereich „Webservice/API“) erzeugen, sofern dort angeboten. Es wird ohne Passwort im
   Anfragefeld `username` übertragen und hat Vorrang vor Benutzername/Passwort, wenn beides
   gesetzt ist.
+- **Quellen der Zugangsdaten** – hier suchen CLI und MCP-Server die Anmeldung, in dieser Reihenfolge
+  und immer als Ganzes aus der ersten Quelle, die einen Teil davon liefert: die Befehlszeile, die
+  Umgebung (eine Variable oder ihre `_FILE`-Form, die eine Datei nennt), `$CREDENTIALS_DIRECTORY`
+  (systemd), die Zugangsdaten-Datei (`regstat config`). Dort kann statt eines Werts ein
+  **Helper** stehen: ein Befehl, der den Wert ausgibt.
 
 Wie Zugangsdaten übertragen werden und warum Weiterleitungen nicht gefolgt wird, beschreibt
 [DEVELOPING.md](DEVELOPING.md) (englisch).
@@ -136,12 +141,11 @@ Wie Zugangsdaten übertragen werden und warum Weiterleitungen nicht gefolgt wird
 **Log-Eintrag (log record).** Jede Diagnosezeile, die die CLI nach stderr schreibt: ein
 Zeitstempel, eine Stufe (`ERROR`, `WARN`, `INFO`) und ein Thema `regstat.<Bereich>`, als
 Text (im Stil von log4j) oder mit `--log-format jsonl` als ein JSON-Objekt pro Zeile. Die
-Bereiche: `cli` (Bedienfehler, Meldungen von commander, unerwartete Fehler, die Warnung
-vor Zugangsdaten in einer Option), `api` (die Antworten von GENESIS: ein Fehlerstatus, der
+Bereiche: `cli` (Bedienfehler, Meldungen von commander, unerwartete Fehler), `api` (die Antworten von GENESIS: ein Fehlerstatus, der
 Hinweis zu den Zugangsdaten und eine fehlerhafte Antwort — ungültiges JSON, die falsche
 Form, ein leerer Body, eine Zahl, die JSON nicht exakt tragen kann, eine HTML-Seite statt einer Datei, eine Anmeldeprüfung, die
-nichts bestätigt), `http` (die Verbindung, die Klartext-Warnung und je Wiederholung eine WARN-Zeile vor dem Warten), `config` (die
-Zugangsdaten-Datei) und `output` (die `-o`-Datei, Schreibfehler auf stdout, eine Antwort, die zu
+nichts bestätigt), `http` (die Verbindung, die Klartext-Warnung und je Wiederholung eine WARN-Zeile vor dem Warten), `config` (die Zugangsdaten und
+wo sie liegen, auch die Warnung vor einer veralteten Option) und `output` (die `-o`-Datei, Schreibfehler auf stdout, eine Antwort, die zu
 tief verschachtelt oder zu groß zum Ausgeben ist). Ein Eintrag ist immer eine Zeile; Steuerzeichen
 darin werden maskiert.
 

@@ -37,13 +37,17 @@ The Regionaldatenbank needs a personal account: a token, or a username and passw
 at the first tool call, from:
 
 1. its environment (what an MCP client's config sets): `REGIONALSTATISTIK_API_TOKEN`, or
-   `REGIONALSTATISTIK_USERNAME` and `REGIONALSTATISTIK_PASSWORD`;
-2. else the login stored with `regstat config set token` (or `username` and `password`; the
+   `REGIONALSTATISTIK_USERNAME` and `REGIONALSTATISTIK_PASSWORD`; each also with `_FILE`
+   (`REGIONALSTATISTIK_API_TOKEN_FILE`), naming a file that holds it;
+2. files named `token`, `username`, `password` in `$CREDENTIALS_DIRECTORY` (systemd's
+   `LoadCredential=`);
+3. the login stored with `regstat config set token` (or `username` and `password`; the
    CLI's credentials file, `$XDG_CONFIG_HOME/regionalstatistik/credentials`, else
-   `~/.config/regionalstatistik/credentials`; a file others can read is refused, naming the fix).
+   `~/.config/regionalstatistik/credentials`; a file others can read is refused, naming the fix). A stored
+   helper command is run by the server too, without a terminal to ask on.
 
 One login from one place: a token together with a username or password, half a pair, or one part
-from the environment and the other from the file is refused, naming what to change (the CLI lets a
+from the environment and the other from a later source is refused, naming what to change (the CLI lets a
 token win over a username and password; the server, configured once, asks for one). One INFO record
 on stderr says where the login came from, never a value; the token, username and password are
 replaced with `***` in every log record, result and error (a value shorter than 16 characters, such
@@ -81,6 +85,27 @@ claude mcp add regstat -- docker run -i --rm --read-only --cap-drop ALL --securi
 To give the login in the entry rather than the credentials file, add
 `"env": { "REGIONALSTATISTIK_API_TOKEN": "…" }`. With the image, pass it through: `docker run -i --rm --read-only --cap-drop ALL --security-opt no-new-privileges -e
 REGIONALSTATISTIK_API_TOKEN ghcr.io/maschinenlesbar-org/regionalstatistik-mcp:latest`.
+
+A `_FILE` variable keeps the login out of the client's config and of `docker inspect`. With Docker
+Compose, over HTTP (see below for the bearer token):
+
+```yaml
+services:
+  regstat-mcp:
+    image: ghcr.io/maschinenlesbar-org/regionalstatistik-mcp:latest
+    command: ["--transport", "http", "--host", "0.0.0.0", "--allowed-hosts", "localhost,127.0.0.1", "--auth-token-file", "/run/secrets/mcp-token"]
+    ports: ["127.0.0.1:3000:3000"]
+    user: "1000:1000"           # the owner of the two files (`id -u`, `id -g`)
+    read_only: true
+    environment:
+      REGIONALSTATISTIK_API_TOKEN_FILE: /run/secrets/genesis-token
+    secrets: [genesis-token, mcp-token]
+secrets:
+  genesis-token:
+    file: ./genesis-token.txt   # your GENESIS token
+  mcp-token:
+    file: ./mcp-token.txt       # the bearer token, mode 600
+```
 
 **Over HTTP** (Streamable HTTP, one endpoint `POST /mcp`) the server calls GENESIS with your account
 for whoever reaches it, so it **refuses to start without `--auth-token-file <path>`** and then

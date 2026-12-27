@@ -8,45 +8,49 @@ find them with `find` / `catalogue`.
 
 ## Credentials & global options
 
-Set credentials once (see [README](README.md)). Prefer the **environment
-variables** over the flags: a credential passed as a flag is visible in the
-process table and shell history, so the CLI warns to stderr when it detects one.
+Set the login once (see the [README](README.md)), in the environment or in the credentials file; a
+token or password never belongs on the command line, where `ps` and the shell history show it.
 Nothing the CLI prints repeats a credential: the token, username and password
-(flag, env var or credentials file) and any `user:pass@` in a URL show as `***` — in usage errors, in
+(from any source) and any `user:pass@` in a URL show as `***` — in usage errors, in
 an unknown command or surplus argument, and in a server answer that echoes them — in
 the data on stdout only as a whole value (`"Username": "***"`), never inside other text.
 
 ```bash
 export REGIONALSTATISTIK_USERNAME="…"
 export REGIONALSTATISTIK_PASSWORD="…"    # or REGIONALSTATISTIK_API_TOKEN
+export REGIONALSTATISTIK_API_TOKEN_FILE=/run/secrets/token   # or a file that holds it (each variable has a _FILE form)
 
 # Or stored once in a credentials file (typed without echo, or piped in)
 regstat config set username
 regstat config set password              # or: regstat config set token
+
+# Or piped in for one run
+pass show genesis | regstat --username me --password-stdin logincheck
 ```
 
-Precedence is flag > env var > the credentials file > unset. `regstat config` keeps the
-login in `$XDG_CONFIG_HOME/regionalstatistik/credentials` (else
-`~/.config/regionalstatistik/credentials`), mode 0600, written atomically; `config set
-<token|username|password>` reads the value from a prompt without echo or from stdin (at
-most 64 KiB), never from the command line (an extra argument, or a value given with `--token`,
-`--username` or `--password`, is a usage error, exit 2, nothing stored, and the value is not repeated); `config get` shows it masked (`abcd…wxyz`;
-`****` for a password and for any value below 20 characters; `--reveal` prints it
-whole); `config list` and `config unset` do what they say. `regstat config` prints to
-stdout only and refuses `-o` (exit 2). The file is read
-only when no flag and no env var gives any credential (so a login never mixes the two
-places), only by commands that send credentials (not `hello`), and a file that others
-can read is refused then, naming `chmod 600`. From the file, too, a token wins over
-username and password; a username without a password is a usage error (exit 2).
+Precedence: *command line > environment variable or its `_FILE` > `$CREDENTIALS_DIRECTORY` > credentials file > none*
+(details in the [README](README.md)). `regstat config` keeps the login in
+`$XDG_CONFIG_HOME/regionalstatistik/credentials` (else `~/.config/regionalstatistik/credentials`), mode 0600, written
+atomically. `config set token|username|password` reads the value from a prompt without echo or from
+stdin (at most 64 KiB), never from the command line: an extra argument, or a value given with
+`--token`, `--username` or `--password`, is a usage error (exit 2, nothing stored, the value not
+repeated). `config set <name> --helper '<command>'` stores a command that prints the value instead.
+`config get <name>` shows it masked (`abcd…wxyz`; `****` for a password and for any value below 20
+characters; `--reveal` prints it whole), `config list` what is stored, and `config unset <name>`
+removes it. `regstat config` prints to stdout only and refuses `-o` (exit 2).
+A token wins over a username and password from the same source, and half a login is a usage error (exit
+2), wherever it comes from. The credentials file is read only by commands that send credentials (not
+`hello`), and a file that others can read is refused then (exit 1), naming `chmod 600`.
 
 Global options (valid on any command). Each option takes one value: giving one
-twice (`--start-year 2020 --start-year 2021`, `--token a --token b`) is a usage
+twice (`--start-year 2020 --start-year 2021`, `--username a --username b`) is a usage
 error (exit 2), not "the last one wins".
 
 | Flag | Meaning |
 |---|---|
-| `--username <u>` · `--password <p>` | account login (env `REGIONALSTATISTIK_USERNAME` / `REGIONALSTATISTIK_PASSWORD`); per field, so `--username` from a flag can take its password from the env var. A `--password` value starting with `--` is a usage error (exit 2) — usually a missing password that took the next option; put such a password in the env var |
-| `--token <t>` | API token (env `REGIONALSTATISTIK_API_TOKEN`); wins over username/password, but a `--username`/`--password` flag beats a token from the env var — the CLI then says on stderr that the env token is not used |
+| `--username <u>` · `--password-stdin` | account login; the password is read from stdin (or `REGIONALSTATISTIK_USERNAME` / `REGIONALSTATISTIK_PASSWORD`, their `_FILE` forms, `regstat config set`). A flag beats its variable per field, so `--username` can take its password from the environment. A value starting with `--` is a usage error (exit 2) — usually a missing one that took the next option |
+| `--token-stdin` | read the API token from stdin (or `REGIONALSTATISTIK_API_TOKEN`, `REGIONALSTATISTIK_API_TOKEN_FILE`, `regstat config set token`); wins over username/password, but a username or password on the command line beats a token from the environment — the CLI then says on stderr that the token is not used |
+| `--token <t>` · `--password <p>` | **deprecated**, removed in the next minor release: the secret is visible in `ps` and kept in the shell history. Still work, with a `WARN` record of `regstat.config` |
 | `--base-url <url>` | API base (default `https://www.regionalstatistik.de`); `http(s)` only, written `https://` and the host (not `http:host` or `http:///host`), a path prefix is fine, but no query, fragment, userinfo, backslash, whitespace or control characters. Requests go to the URL as it parses (host lower-cased, a default port dropped). A plain `http:` URL to a host other than loopback logs one warning on stderr (see below) |
 | `--language <de\|en>` | response language (not sent unless given; the server default is `de`; English labels are partial) |
 | `--pagelength <n>` | max list results, `1..25000` (server default 100) |

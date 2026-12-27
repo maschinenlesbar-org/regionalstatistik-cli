@@ -127,6 +127,10 @@ possible), `()` (limited informative value), `p` (provisional), `r` (revised),
 - **API token** — a personal token generated in the GENESIS web UI
   ("Webservice/API" section) where offered. Placed in the `username` request
   field with no password; wins over username/password when both are set.
+- **Credential sources** — where the CLI and the MCP server look for the login, in this order, taking
+  it whole from the first that gives any of it: the command line, the environment (a variable, or its
+  `_FILE` form naming a file), `$CREDENTIALS_DIRECTORY` (systemd), the credentials file (`regstat
+  config`), which may hold a **helper** instead of a value: a command that prints it.
 
 See [DEVELOPING.md](DEVELOPING.md) for how credentials are passed on the wire
 and why redirects are not followed.
@@ -136,11 +140,11 @@ and why redirects are not followed.
 **Log record.** Every diagnostic line the CLI writes to stderr: a timestamp, a level
 (`ERROR`, `WARN`, `INFO`) and a topic `regstat.<area>`, as text (log4j style) or with
 `--log-format jsonl` as one JSON object per line. The areas: `cli` (usage errors,
-commander's messages, unexpected errors, the warning about a credential given as a flag),
+commander's messages, unexpected errors),
 `api` (GENESIS's answers: an error status, the credentials hint, and a malformed answer —
 bad JSON, the wrong shape, an empty body, a number JSON cannot carry exactly, an HTML page instead of a file, a login check
 that confirms nothing), `http` (the connection, the cleartext warning, and one WARN per retry before it waits), `config` (the
-credentials file) and `output` (the `-o` file, stdout failures, an answer too deeply nested or
+credentials and where they are kept, a deprecated flag included) and `output` (the `-o` file, stdout failures, an answer too deeply nested or
 too large to print). A record is always one line; control characters in it are escaped.
 
 **Replaced text.** Bytes of an answer that are not valid in its charset, and half characters

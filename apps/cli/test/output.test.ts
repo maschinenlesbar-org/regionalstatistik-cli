@@ -170,7 +170,7 @@ test("a target whose directory can't take the file is a usage error before any r
           const cli = makeCli();
           assert.equal(await run([...argv, ...command], cli.deps), 2, argv.join(" "));
           assert.equal(cli.mt.calls.length, 0, `${argv.join(" ")} sent a request`);
-          assert.match(cli.err.join("\n"), /^ERROR \[regstat\.output\] Cannot write to "/, argv.join(" "));
+          assert.match(cli.err.join("\n"), /^ERROR \[regstat\.output\] Cannot write to "/m, argv.join(" "));
           assert.match(cli.err.join("\n"), message, argv.join(" "));
         }
       }

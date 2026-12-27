@@ -68,8 +68,9 @@ dimensions and time span, and browse codes by pattern, on stdio or Streamable HT
 handle the skills' traps: "nothing found" answered as success (the tools say whether the code
 doesn't exist or the selection excluded everything), region keys that must stay text (`08221`),
 value symbols that are not 0, tables too large for a direct fetch. The server takes your login from
-`REGIONALSTATISTIK_API_TOKEN` (or `REGIONALSTATISTIK_USERNAME` and `REGIONALSTATISTIK_PASSWORD`),
-else the one stored with `regstat config set`, never from its command line; over HTTP it requires a
+`REGIONALSTATISTIK_API_TOKEN` (or `REGIONALSTATISTIK_USERNAME` and `REGIONALSTATISTIK_PASSWORD`;
+each also as `_FILE`), from systemd's `$CREDENTIALS_DIRECTORY`, or as stored with `regstat config
+set`, never from its command line; over HTTP it requires a
 bearer token (`--auth-token-file`), so your account never becomes an open endpoint. Setup for
 Claude Code, Claude Desktop and VS Code:
 [MCP.md](https://github.com/maschinenlesbar-org/regionalstatistik-cli/blob/main/MCP.md).
@@ -90,29 +91,65 @@ Authenticate with your **username + password**, or with a personal **API token**
 if your account provides one (GENESIS "Webservice/API" section). No credential
 is bundled with this tool.
 
-| How | Flag | Env var |
-|-----|------|---------|
-| Username + password | `--username <u>` / `--password <p>` | `REGIONALSTATISTIK_USERNAME` / `REGIONALSTATISTIK_PASSWORD` |
-| Token | `--token <t>` | `REGIONALSTATISTIK_API_TOKEN` |
+The CLI looks for the login in this order, and takes it whole from the first source that gives any of it:
+*command line > environment variable or its `_FILE` > `$CREDENTIALS_DIRECTORY` > credentials file > none*.
 
-Precedence per field is **flag > env var > the credentials file > unset** (the
-file is consulted only when no flag and no env var gives any credential — see
-*Store it once* below); a token takes precedence
-over username/password — except that a `--username`/`--password` **flag** beats
-a token from `REGIONALSTATISTIK_API_TOKEN`, so the account you name on the
-command line is the one used, and the CLI says on stderr that the env token is
-not used. Fields mix: `--username` on the command line takes its password from
-`REGIONALSTATISTIK_PASSWORD` (and `--password` its username from
-`REGIONALSTATISTIK_USERNAME`). Only `regstat hello` works without credentials
-(and `regstat logincheck`, which then answers as the guest user `GAST`).
-Credentials are sent exactly as given: a blank credential flag, or one with
-leading or trailing whitespace (which an HTTP header cannot carry), is refused
-with exit 2; a blank env var counts as unset. A `--password` value that starts
-with `--` is refused too (exit 2, nothing sent): `--password --compact` almost
-always means the password is missing and the next option was taken for it. A
-password that really starts with `--` goes in `REGIONALSTATISTIK_PASSWORD`.
+- **On the command line**: `--token-stdin`, or `--username <u>` with `--password-stdin`; the secret is
+  read from stdin, one trailing line break dropped (`pass show genesis | regstat --username me
+  --password-stdin logincheck`). `--token <t>` and `--password <p>` still work, but are **deprecated**: a
+  secret in an argument is visible in `ps` and kept in the shell history. They log a `WARN` record of
+  `regstat.config` and go away in the next minor release.
+- **In the environment**: `REGIONALSTATISTIK_API_TOKEN`, or `REGIONALSTATISTIK_USERNAME` and `REGIONALSTATISTIK_PASSWORD`; each also with
+  `_FILE` (`REGIONALSTATISTIK_PASSWORD_FILE`), naming a file that holds it (Docker's and Kubernetes' secrets).
+  Setting a variable and its `_FILE` is a usage error (exit `2`); a blank variable counts as unset.
+- **From systemd**: files named `token`, `username`, `password` in `$CREDENTIALS_DIRECTORY`
+  (`LoadCredential=password:<path>`).
+- **Stored once**, in a credentials file of its own:
+
+```bash
+regstat config set token            # typed at a prompt without echo, or piped in
+regstat config set username         # or a username and a password
+regstat config set password
+regstat config get token            # masked: 0123…cdef (--reveal prints it whole)
+regstat config list                 # what is stored, and where
+regstat config unset token
+```
+
+`config set` never takes the value from the command line. The file is
+`$XDG_CONFIG_HOME/regionalstatistik/credentials`, else `~/.config/regionalstatistik/credentials`: mode 0600 in a directory
+of mode 0700, replaced atomically by one writer at a time (`credentials.lock` beside it; a second
+`config set` waits up to 2 s, then fails with exit `1` and changes nothing). A link, another user's
+file or one others can read is refused (exit `1`), naming the fix. `get`, `list` and the record of
+`set` show a value masked: a token as `0123…cdef`, a password never (`****`), and any value below 20
+characters as `****` too. `regstat config` prints to stdout only: `-o` is refused.
+
+The file holds the login in plain text. To keep a secret in a password manager instead, store a
+command that prints it:
+
+```bash
+regstat config set password --helper 'pass show genesis'
+```
+
+The command runs through `/bin/sh` each time the login is needed: the first line it prints is the
+value, it has 60 seconds, and its own prompt can show on the terminal. `config get` and `config list`
+show the command, not the value (`config get --reveal` runs it). Not on Windows. Nothing here asks a
+password manager or keychain by itself.
+
+A **token wins** over a username and password from the same source, except that a `--username` or a
+password given on the command line beats a token from the environment: the account you name there is
+the one used, and the CLI says on stderr that the token is not used. `--username` goes with a password
+from the environment, but a login is never pieced together from the run and a later source: a stored
+password does not complete a `REGIONALSTATISTIK_USERNAME`. Half a login is refused (exit `2`), naming the half that
+was set.
+
+Only `regstat hello` works without credentials (and `regstat logincheck`, which then answers as the
+guest user `GAST`). Credentials are sent exactly as given: a blank flag, a control character, or
+leading or trailing whitespace (which an HTTP header cannot carry) is refused with exit `2` (exit `1`
+for a stored one); spaces inside a password are fine. A flag's value that starts with `--` is refused
+too: `--username --compact` almost always means the value is missing and the next option was taken for
+it.
 No message repeats a credential: the CLI prints `***` in place of the token,
-username and password (from flags, env vars or the credentials file) and of any `user:pass@` in a URL,
+username and password (from any source) and of any `user:pass@` in a URL,
 wherever they would appear — a usage error, an unknown command, the server's echo.
 In the data on stdout a credential the server echoes is replaced only as a whole value
 (`"Username": "***"`), never inside other text, so a short password such as `2023`
@@ -123,47 +160,6 @@ characters (up to U+00FF). A character beyond that (`€`, an emoji) is refused
 with exit 2 before anything is sent. Latin-1 characters such as `ä` are sent as
 single ISO-8859-1 bytes, not UTF-8; whether GENESIS accepts an umlaut password
 in that encoding has not been verified.
-
-> **Prefer the environment variables.** A credential passed as a `--token` /
-> `--username` / `--password` **flag** is visible in the process table (`ps`,
-> `/proc`) to other local users and is persisted in your shell history — the
-> account *password* is especially sensitive. The CLI logs a warning on stderr
-> (`WARN  [regstat.cli] …`) when it detects a flag-supplied credential. Set the env var instead;
-> it takes effect whenever the corresponding flag is absent — or store the login
-> once with `regstat config set` (below).
-
-```bash
-export REGIONALSTATISTIK_USERNAME="your-username"
-export REGIONALSTATISTIK_PASSWORD="your-password"
-```
-
-**Or store it once**, in a credentials file of its own (the same mechanism as
-[openka-cli](https://github.com/maschinenlesbar-org/openka-cli)'s `ka config`):
-
-```bash
-regstat config set username                  # typed at a prompt, without echo
-regstat config set password
-regstat config set token                     # or a token instead of the pair
-printf %s "$TOKEN" | regstat config set token  # or piped in
-regstat config get token                     # masked: 0123…cdef (--reveal prints it whole)
-regstat config list                          # what is stored, and where (a password, and any value below 20 characters, shows as ****)
-regstat config unset password
-```
-
-The value is never taken from the command line, so it reaches neither shell history
-nor `ps`. The file is `$XDG_CONFIG_HOME/regionalstatistik/credentials` (else
-`~/.config/regionalstatistik/credentials`): mode 0600 in a directory of mode 0700,
-replaced atomically by one writer at a time (`credentials.lock` beside it; a second
-`config set` waits up to 2 s, then fails with exit 1 and changes nothing), and not read at all while anyone else could read it. It is
-consulted only when no flag and no env var gives any credential — no token, no
-username, no password — so a login is never pieced together from two places (the error
-for half a login names the half that was set, and a stored login it set aside); from the
-file, too, a token wins over username and password, and a username without a password
-is refused (exit 2). A stored value follows the same rules as a flag (no surrounding
-whitespace, Latin-1 only; spaces inside a password are fine) and is kept out of the
-output like one from the environment. `regstat config` prints to stdout only: `-o` is
-refused (exit 2; redirect stdout instead), so a value never lands on the terminal when
-a file was asked for.
 
 **Base URL.** `--base-url` (default `https://www.regionalstatistik.de`) takes
 `http:` too, for a local mirror or a test server. When it points at plain `http:`
@@ -176,9 +172,9 @@ are. Library users get the same check as `cleartextProblem(baseUrl, secrets)`.
 
 **The log on stderr.** Data goes to stdout; each line on stderr is a **log record**: a
 timestamp (UTC), a level (`ERROR`, `WARN`, `INFO`) and a topic, the program and the area
-it comes from (`regstat.cli` for usage errors and credential notes, `regstat.api` for
+it comes from (`regstat.cli` for usage errors, `regstat.api` for
 GENESIS's answers, a malformed one included, `regstat.http` for the connection, `regstat.config` for the
-credentials file, `regstat.output` for the `-o` file and stdout — each with its
+credentials and where they are kept (the warning about a deprecated flag too), `regstat.output` for the `-o` file and stdout — each with its
 successes and its failures). An error about an answer names the request (`POST <url>: the
 answer is not valid JSON`). Text in an answer is never changed silently: bytes that are not
 valid in its charset and half characters (lone surrogates) are replaced with U+FFFD, so the
@@ -193,7 +189,7 @@ characters is cut and ends in `… (N more characters)`. A credential is kept ou
 2026-10-09T14:03:12.481Z WARN  [regstat.http] the login is sent unencrypted to mirror.example (http:, not https:)
 2026-10-09T14:03:12.700Z WARN  [regstat.http] HTTP 503 from www.regionalstatistik.de: retry 1 of 2 in 200 ms
 2026-10-09T14:03:12.902Z ERROR [regstat.api] GENESIS status 2 (ERROR) / HTTP 404 for POST …
-2026-10-09T14:03:12.902Z INFO  [regstat.api] check your credentials (--token or --username/--password, or the ones stored with `regstat config`).
+2026-10-09T14:03:12.902Z INFO  [regstat.api] check your credentials (the flags, the REGIONALSTATISTIK_* variables, a mounted file, or the ones stored with `regstat config`).
 ```
 
 ```bash
