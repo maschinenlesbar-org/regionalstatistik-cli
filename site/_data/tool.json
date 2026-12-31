@@ -1,0 +1,22 @@
+{
+  "repo": "regionalstatistik-cli",
+  "bin": "regstat",
+  "example": "regstat data table 12411-01-01-4 --region-key 08221 --start-year 2020",
+  "access": {
+    "type": "account",
+    "token": "REGIONALSTATISTIK_API_TOKEN",
+    "user": "REGIONALSTATISTIK_USERNAME",
+    "password": "REGIONALSTATISTIK_PASSWORD"
+  },
+  "documents": "statistikportal.de",
+  "de": {
+    "title": "Statistik nach Kreisen und Gemeinden",
+    "by": "Statistische Ämter",
+    "text": "`regstat` sucht Tabellen in der Regionaldatenbank Deutschland und lädt die Werte für Regierungsbezirke, Kreise und Gemeinden herunter: Bevölkerung, Beschäftigung, Wahlen, Flächennutzung und mehr."
+  },
+  "en": {
+    "title": "Statistics by district and municipality",
+    "by": "Statistical offices",
+    "text": "`regstat` finds tables in the Regionaldatenbank Deutschland and downloads the values for administrative regions, districts and municipalities: population, employment, elections, land use and more."
+  }
+}
